@@ -70,7 +70,7 @@ button { font: inherit; color: inherit; }
 
 /* ---------------------------------------------------------------- section heads: carved steel plaques, sections split by iron bands */
 section { padding: var(--s5) 0 0; scroll-margin-top: 48px; }
-.inner > section::before, footer::before { content: ""; display: block; height: 26px; margin: 0 calc(-1 * var(--gutter)) var(--s5);
+.inner > section::before, #mainView > section::before, .subpage > section::before, footer::before { content: ""; display: block; height: 26px; margin: 0 calc(-1 * var(--gutter)) var(--s5);
   background: url(assets/img/keystone_medallion.png) center / auto 26px no-repeat, url(assets/img/ui_band2.png) center / auto 18px repeat-x; }
 h2 { margin: 0 0 var(--s3); text-align: center; font-weight: 400; line-height: 1; }
 h2 > span { display: inline-block; max-width: 100%; padding: 9px 30px 8px; border: 10px solid transparent; border-image: url(assets/img/ui_steel.png) 10 fill / 10px stretch;
@@ -426,14 +426,44 @@ footer { margin-top: var(--s5); padding: 0 0 var(--s2); }
 .sgboard.ouch{animation:sgouch .35s}
 @keyframes sgouch{0%,100%{box-shadow:inset 0 0 0 0 rgba(200,20,10,0)}40%{box-shadow:inset 0 0 60px 10px rgba(200,20,10,.55)}}
 @media (prefers-reduced-motion: reduce){.sgboard.ouch{animation:none}}
+
+/* ===== Dev Logs and Artwork pages, the latest-log strip, "Coming to the dungeon" cards */
+.links a.pg { color: #1a0f05; text-shadow: none; border: 2px solid #000; background: linear-gradient(#ffd98a, #d99a2b); box-shadow: inset 1px 1px 0 rgba(255, 255, 255, .5), 2px 2px 0 #000; }
+.links a.pg:hover { color: #000; background: linear-gradient(#ffe7b0, #f0bd52); border-color: #000; }
+.links a.on { outline: 2px solid var(--gold2); outline-offset: 1px; }
+.subpage { min-height: 70vh; }
+.subpage h2:focus { outline: none; }
+.back { text-align: center; margin: var(--s4) 0 0; }
+.latest { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 14px; margin-top: var(--s4); padding: 10px 14px; text-align: center; }
+.latest .lk { font-family: var(--f-disp); font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.latest time { font-family: var(--f-disp); font-size: 14px; letter-spacing: .06em; color: #ffe2a0; text-shadow: 1px 1px 0 #000; }
+.latest b { font-family: var(--f-disp); font-weight: 400; font-size: 18px; letter-spacing: .04em; color: #fff1cf; text-shadow: 2px 2px 0 #000; }
+.latest .btn { min-height: 38px; padding: 3px 14px 2px; font-size: 15px; }
+#newsList .post { max-width: 900px; margin-left: auto; margin-right: auto; }
+.pics { list-style: none; margin: 4px 14px 12px; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); }
+.pics button, .cards button { display: block; width: 100%; padding: 0; cursor: zoom-in; text-align: left; color: inherit; font: inherit; }
+.pics img, .cards img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; }
+.pics button:hover img, .cards button:hover img { filter: brightness(1.12); }
+.pics button:active, .cards button:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0 #000; }
+.cgroup + .cgroup { margin-top: var(--s4); }
+.cgroup h3 { text-align: center; font-size: 20px; }
+.cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: var(--s3); }
+.cards b { display: block; padding: 7px 10px 0; font-family: var(--f-disp); font-weight: 400; font-size: 16px; letter-spacing: .04em; color: var(--gold2); text-shadow: 1px 1px 0 #000; }
+.cards small { display: block; padding: 2px 10px 9px; font-size: 14px; line-height: 1.35; color: var(--text); }
+.artby { margin: 6px 0 0; text-align: center; font-size: 14px; color: var(--muted); }
+.arts.n1 { grid-template-columns: minmax(0, 260px); justify-content: center; }
+.arts.n2 { grid-template-columns: repeat(2, minmax(0, 260px)); justify-content: center; }
+@media (max-width: 640px) { .pics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 460px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); } .cards small { font-size: 13px; } .cards b { font-size: 14px; } }
 </style>
 <a class="skip" href="#roadmap">Skip to the roadmap</a>
 <div class="page">
   <nav class="top" aria-label="Sections">
     <a class="brand" href="#top"><img src="assets/img/logo_mark.webp" alt="" width="32" height="32"><span>Soles Creatures Mod</span></a>
-    <div class="links"><a href="#roadmap">Roadmap</a><a href="#creatures">Creatures</a><a href="#artwork">Artwork</a><a href="#trailer">Trailer</a><a href="#install">Install</a><a href="#credits">Credits</a></div>
+    <div class="links"><a href="#roadmap">Roadmap</a><a href="#creatures">Creatures</a><a href="#coming">Coming</a><a href="#trailer">Trailer</a><a href="#install">Install</a><a href="#credits">Credits</a><a class="pg" href="#devlogs">Dev Logs</a><a class="pg" href="#artwork">Artwork</a></div>
   </nav>
   <div class="inner">
+  <div id="mainView">
 
   <header class="hero" id="top">
     <h1><img class="logo" src="assets/img/logo_1000.webp" srcset="assets/img/logo_500.webp 500w, assets/img/logo_1000.webp 1000w" sizes="(max-width: 560px) 300px, 440px" alt="Soles Creatures Mod" width="1000" height="823"></h1>
@@ -483,11 +513,8 @@ footer { margin-top: var(--s5); padding: 0 0 var(--s2); }
       <p class="hint"><span class="h1">Drag to look around. Click the map, then roll the wheel to zoom.</span><span class="h2">Click a room or creature to inspect it. Drag to look, wheel to zoom.</span></p>
       <div class="legend" aria-hidden="true"><span class="st-done">Done</span><span class="st-wip">To be finished</span><span class="st-next">Planned</span><span class="st-goal">Long-term goal</span><span class="st-rel">Release</span></div>
     </div>
-    <!-- the news feed: written by app.js from NEWS in data.js (newest first) -->
-    <div class="news" id="news" aria-labelledby="h-news">
-      <h3 class="newshead" id="h-news">Dungeon News</h3>
-      <div id="newsList"></div>
-    </div>
+    <!-- the newest dev log, written by app.js from NEWS in data.js -->
+    <div class="latest framed" id="latestLog"></div>
   </section>
 
   <section id="creatures" aria-labelledby="h-cr">
@@ -517,12 +544,11 @@ footer { margin-top: var(--s5); padding: 0 0 var(--s2); }
     </div>
   </section>
 
-  <section id="artwork" aria-labelledby="h-art">
-    <h2 id="h-art"><span>Artwork</span></h2>
-    <p class="sub">Concept art for the new creatures, drawn by <a href="https://www.instagram.com/toadly_toons/" target="_blank" rel="noopener">@toadly_toons</a> on Instagram. Click a drawing to enlarge it.</p>
-    <!-- written by app.js from ART in data.js -->
-    <div id="artList"></div>
-    <p class="artmore">More concept art coming soon.</p>
+  <section id="coming" aria-labelledby="h-co">
+    <h2 id="h-co"><span>Coming to the Dungeon</span></h2>
+    <p class="sub">Still in the works: new creatures, new Goodly Heroes, Elbert's Firm and new rooms. Click a picture to enlarge it.</p>
+    <!-- written by app.js from COMING in data.js -->
+    <div id="comingList"></div>
   </section>
 
   <section id="trailer" aria-labelledby="h-tr">
@@ -546,12 +572,34 @@ footer { margin-top: var(--s5); padding: 0 0 var(--s2); }
     </ol>
   </section>
 
+  </div>
+  <div class="subpage" id="pg-devlogs" hidden>
+  <section id="devlogs" aria-labelledby="h-dl">
+    <h2 id="h-dl" tabindex="-1"><span>Dev Logs</span></h2>
+    <p class="sub">What's new in the mod, newest first. Click a line to see it on the roadmap.</p>
+    <!-- written by app.js from NEWS in data.js (newest first) -->
+    <div class="news" id="newsList"></div>
+    <p class="back"><a class="btn ghost" href="#top">Back to the dungeon</a></p>
+  </section>
+  </div>
+  <div class="subpage" id="pg-artwork" hidden>
+  <section id="artwork" aria-labelledby="h-art">
+    <h2 id="h-art" tabindex="-1"><span>Artwork</span></h2>
+    <p class="sub">Concept art for the new creatures. Each drawing is credited to its artist. Click a drawing to enlarge it.</p>
+    <!-- written by app.js from ART in data.js -->
+    <div id="artList"></div>
+    <p class="artmore">More concept art coming soon.</p>
+    <p class="back"><a class="btn ghost" href="#top">Back to the dungeon</a></p>
+  </section>
+  </div>
+
   <section id="credits" aria-labelledby="h-cd">
     <h2 id="h-cd"><span>Credits</span></h2>
     <div class="cols framed">
       <div>
         <h3>Mod by Soles</h3>
-        <p><b>Concept art:</b> <a href="https://www.instagram.com/toadly_toons/" target="_blank" rel="noopener">@toadly_toons</a> (Instagram).</p>
+        <p><b>Concept art:</b> Molynx by <a href="https://www.instagram.com/toadly_toons/" target="_blank" rel="noopener">@toadly_toons</a> (Instagram). Elder Goblin sketch by an unknown artist.</p>
+        <p><b>Creature designs:</b> Classic Reaper by Quuz, Tentacle by Scorpio, Time Mage by Trotim (KeeperFX).</p>
         <p><b>Special thanks:</b> the Flame team, the KeeperFX team, Keeper Klan, Quuz and Coolkid.</p>
         <p><b>Inspiration and assets:</b> Peter Molyneux and the Bullfrog team, MegaGlest (some creature art is adapted from MegaGlest game art by the MegaGlest team, <a href="https://megaglest.org/" target="_blank" rel="noopener">megaglest.org</a>, used under <a href="https://creativecommons.org/licenses/by-sa/3.0/" target="_blank" rel="noopener">CC BY-SA 3.0</a>).</p>
       </div>
@@ -661,6 +709,30 @@ const STATUS = { done: 'Done', wip: 'To be finished', next: 'Planned', goal: 'Lo
 // Then rebuild (python3 tools/build.py). Nothing else needs to change.
 const NEWS = [
   {
+    date: '2026-11-29', title: 'Elbert\'s Firm, new heroes and a demo date',
+    body: [
+      'A big one. The mod now has a villain: Elbert Alvisol, a tycoon from another realm who has bought up the Underworld, and the four associates of his Firm who run it for him. They are the bosses of the new campaign.',
+      'Two new creatures and four new Goodly Heroes are designed and modelled, three rooms have new looks, and several creatures have new moves. The first demo is planned for 27 to 30 December 2026.',
+    ],
+    pics: [
+      ['dev_eldergoblin', 'The Elder Goblin'], ['dev_tentacle', 'The Tentacle, design by Scorpio'], ['dev_friar', 'The Tithe Friar'],
+      ['dev_elbert', 'Elbert Alvisol'], ['dev_lair', 'The new Lair'], ['dev_fire', 'The Dragon\'s Burning Breath'],
+    ],
+    items: [
+      { t: 'Official Trailer #2 is finished', st: 'done' },
+      { t: 'New look for the Lair, Treasury and Hatchery (the names stay the same)', st: 'done', room: 'textures' },
+      { t: 'Elder Goblin: what a Goblin grows into after a very rough puberty. A slow, tough tank (model done)', st: 'wip', room: 'creatures' },
+      { t: 'Tentacle: a new creature designed by Scorpio of Keeper Klan, rebuilt for the mod (model done)', st: 'wip', room: 'creatures' },
+      { t: 'New Goodly Heroes: the Tithe Friar, the Pigeoneer, the White Hart and the Time Mage (by Trotim)', st: 'wip', room: 'heroes' },
+      { t: 'Elbert\'s Firm: Elbert Alvisol, Silas Grimsby, Gideon Harrow, Lucius Vane and Thaddeus Anvill', st: 'wip', room: 'campaign' },
+      { t: 'New moves: Molynx\'s mace smash stuns, the Dragon\'s Burning Breath knocks back, the Tithe Friar\'s Sanctus Bell reveals invisible creatures, Sejanus drags fleeing heroes', st: 'wip' },
+      { t: 'New spells and traps: Cave-In, Conceal Monster and the Fool\'s Gold trap', st: 'wip', room: 'traps' },
+      { t: 'Molynx and the Classic Reaper are now sacrifice-only: find their recipes at the Temple', st: 'wip', room: 'sacrifice' },
+      { t: 'A new 12-level campaign against Elbert\'s Firm, with its own campaign map', st: 'next', room: 'campaign' },
+      { t: 'First demo: 27 to 30 December 2026', st: 'rel', room: 'release' },
+    ],
+  },
+  {
     date: '2026-11-16', title: 'Krefft joins the dungeon',
     body: ['The eighth new creature is here: Krefft, a greedy loan-shark turtle who runs the Casino and collects his debts in the Torture Chamber. He is based on Soles\' own pet turtle.'],
     items: [
@@ -699,10 +771,41 @@ const NEWS = [
 // HOW TO ADD ART: put the images in assets/img/ (a ~1200px-tall .jpg plus a ~480px-tall "_s" thumbnail) and add an entry:
 //   { creature: 'Name', pieces: [{ img: 'art_name_sketch', w: 675, h: 1200, label: 'sketch' }, ...] }
 const ART = [
-  { creature: 'Molynx', pieces: [
+  { creature: 'Molynx', by: '@toadly_toons', link: 'https://www.instagram.com/toadly_toons/', pieces: [
     { img: 'art_molynx_sketch', w: 675, h: 1200, label: 'sketch' },
     { img: 'art_molynx_colour', w: 675, h: 1200, label: 'colour' },
     { img: 'art_molynx_ink', w: 675, h: 1200, label: 'ink' },
+  ] },
+  { creature: 'Elder Goblin', by: 'Unknown artist', pieces: [
+    { img: 'art_eldergoblin_sketch', w: 512, h: 640, label: 'sketch' },
+  ] },
+];
+// "Coming to the dungeon": cards on the main page; img is an assets/img/ .jpg (960x540)
+const COMING = [
+  { group: 'New creatures', cards: [
+    { img: 'dev_eldergoblin', name: 'Elder Goblin', line: 'What a Goblin grows into. Rough puberty, rougher temper.' },
+    { img: 'dev_tentacle', name: 'Tentacle', line: 'Finger legs and one wicked spike. Design by Scorpio of Keeper Klan.' },
+  ] },
+  { group: 'New Goodly Heroes', cards: [
+    { img: 'dev_friar', name: 'Tithe Friar', line: 'Rings the Sanctus Bell. Nothing stays hidden.' },
+    { img: 'dev_pigeoneer', name: 'Pigeoneer', line: 'Scouts for the Firm, carrier pigeon in hand.' },
+    { img: 'dev_whitehart', name: 'White Hart', line: 'The heroes\' warhorse. Charges in and shoves.' },
+    { img: 'dev_timemage', name: 'Time Mage', line: 'A KeeperFX favourite by Trotim, now a Goodly Hero.' },
+  ] },
+  { group: 'Elbert\'s Firm', cards: [
+    { img: 'dev_elbert', name: 'Elbert Alvisol', line: 'Bought the Underworld. Wants a return on it.' },
+    { img: 'dev_grimsby', name: 'Silas Grimsby', line: 'The Bailiff. Serves the eviction notice.' },
+    { img: 'dev_harrow', name: 'Gideon Harrow', line: 'Master of the Hunt, with his falcons.' },
+    { img: 'dev_vane', name: 'Lucius Vane', line: 'The Pawnbroker. Everything has a price.' },
+    { img: 'dev_anvill', name: 'Thaddeus Anvill', line: 'The Ironmaster of the Deep Forges.' },
+  ] },
+  { group: 'New rooms and moves', cards: [
+    { img: 'dev_lair', name: 'Lair', line: 'The Back Pay Barracks, where your creatures sleep.' },
+    { img: 'dev_treasury', name: 'Treasury', line: 'The hoard, with the game\'s own gold piles.' },
+    { img: 'dev_hatchery', name: 'Hatchery', line: 'The farmyard, with pitchforks in the hay.' },
+    { img: 'dev_slam', name: 'Mace Smash', line: 'Molynx\'s mace stuns the heroes it hits.' },
+    { img: 'dev_bell', name: 'Sanctus Bell', line: 'The Tithe Friar reveals invisible creatures.' },
+    { img: 'dev_drag', name: 'Sejanus\'s catch', line: 'Fleeing heroes get dragged back.' },
   ] },
 ];
 // the camera's tour: [x, z, distance]
@@ -1738,7 +1841,7 @@ const hasGL = !!window.THREE && (() => { try { const c = document.createElement(
 const UI = {
   active: false, openItem: null, dg: null, live: false,
   init() {
-    Feed.render(); Art.init(); Slap.init();
+    Feed.render(); Art.init(); Slap.init(); Pages.init();
     this.map = $('#map'); this.panel = $('#panel'); this.tags = $('#tags'); this.who = $('#who');
     // roadmap list buttons (the readable roadmap) open the same room panel
     for (const b of $$('[data-item]')) b.addEventListener('click', () => { this.opener = b; const it = ROAD.find((r) => r.id === b.dataset.item); if (!this.map.classList.contains('mode-still')) this.map.scrollIntoView({ behavior: REDUCED ? 'auto' : 'smooth', block: 'center' }); this.openRoom(it, false); });
@@ -2006,8 +2109,11 @@ const Feed = {
           const chip = `<span class="chip st-${i.st}">${esc(STATUS[i.st])}</span>`, txt = `<span class="nt">${esc(i.t)}</span>`;
           return `<li>${i.room ? `<button type="button" data-item="${esc(i.room)}" title="Show on the map">${chip}${txt}</button>` : `<div class="nrow">${chip}${txt}</div>`}</li>`; }).join('')}</ul></div>`;
       }).join('');
-      return `<article class="post framed"><header><time datetime="${esc(p.date)}">${this.date(p.date)}</time><h4>${esc(p.title)}</h4></header>${(p.body ?? []).map((b) => `<p>${esc(b)}</p>`).join('')}${groups}</article>`;
+      const pics = (p.pics ?? []).length ? `<ul class="pics">${p.pics.map(([img, cap]) => `<li><button class="framed" type="button" data-lb="${Art.add('log', { src: `assets/img/${img}.jpg`, w: 960, h: 540, cap })}" aria-label="Enlarge: ${esc(cap)}"><img src="assets/img/${img}.jpg" alt="${esc(cap)}" width="960" height="540" loading="lazy"></button></li>`).join('')}</ul>` : '';
+      return `<article class="post framed"><header><time datetime="${esc(p.date)}">${this.date(p.date)}</time><h4>${esc(p.title)}</h4></header>${(p.body ?? []).map((b) => `<p>${esc(b)}</p>`).join('')}${pics}${groups}</article>`;
     }).join('');
+    const top = posts[0], lt = $('#latestLog');
+    if (lt && top) lt.innerHTML = `<span class="lk">Latest dev log</span><time datetime="${esc(top.date)}">${this.date(top.date)}</time><b>${esc(top.title)}</b><a class="btn" href="#devlogs">Read the Dev Logs</a>`;
   },
 };
 // ===================================================================== sound: DK2's own sounds (the Hand's slap, the Imp's squeals, ...)
@@ -2123,13 +2229,17 @@ const Slap = {
 };
 // ===================================================================== concept art (ART in data.js) and its lightbox
 const Art = {
-  list: [], i: 0,
+  sets: {}, list: [], i: 0,
+  add(set, it) { const l = (this.sets[set] ??= []); return `${set}:${l.push(it) - 1}`; },
+  credit(a) { return a.link ? `<a href="${esc(a.link)}" target="_blank" rel="noopener">${esc(a.by)}</a>` : esc(a.by); },
   init() {
+    const cb = $('#comingList');
+    if (cb) cb.innerHTML = COMING.map((g) => `<div class="cgroup"><h3>${esc(g.group)}</h3><ul class="cards">${g.cards.map((c) => `<li><button class="framed" type="button" data-lb="${this.add('coming', { src: `assets/img/${c.img}.jpg`, w: 960, h: 540, cap: `${c.name}: ${c.line}` })}" aria-label="Enlarge: ${esc(c.name)}"><img src="assets/img/${c.img}.jpg" alt="${esc(c.name)}" width="960" height="540" loading="lazy"><b>${esc(c.name)}</b><small>${esc(c.line)}</small></button></li>`).join('')}</ul></div>`).join('');
     const box = $('#artList'); if (!box) return;
-    box.innerHTML = ART.map((a) => `<div class="artset"><h3>${esc(a.creature)}</h3><ul class="arts">${a.pieces.map((p) => {
-      const n = this.list.push({ src: `assets/img/${p.img}.jpg`, w: p.w, h: p.h, cap: `${a.creature} \u2013 concept art by @toadly_toons (${p.label})` }) - 1;
-      return `<li><button class="framed" type="button" data-art="${n}" aria-label="Enlarge: ${esc(a.creature)}, ${esc(p.label)}"><img src="assets/img/${p.img}_s.jpg" alt="${esc(a.creature)} concept art by @toadly_toons, ${esc(p.label)}" width="270" height="480" loading="lazy"><span>${esc(p.label)}</span></button></li>`; }).join('')}</ul></div>`).join('');
-    for (const b of $$('[data-art]')) b.addEventListener('click', () => this.open(+b.dataset.art, b));
+    box.innerHTML = ART.map((a) => `<div class="artset"><h3>${esc(a.creature)}</h3><ul class="arts${a.pieces.length < 3 ? ' n' + a.pieces.length : ''}">${a.pieces.map((p) => {
+      const n = this.add('art', { src: `assets/img/${p.img}.jpg`, w: p.w, h: p.h, cap: `${a.creature} \u2013 concept art, ${a.by} (${p.label})` });
+      return `<li><button class="framed" type="button" data-lb="${n}" aria-label="Enlarge: ${esc(a.creature)}, ${esc(p.label)}"><img src="assets/img/${p.img}_s.jpg" style="aspect-ratio:${p.w} / ${p.h}" alt="${esc(a.creature)} concept art, ${esc(a.by)}, ${esc(p.label)}" width="270" height="480" loading="lazy"><span>${esc(p.label)}</span></button><p class="artby">Art by ${this.credit(a)}</p></li>`; }).join('')}</ul></div>`).join('');
+    for (const b of $$('[data-lb]')) b.addEventListener('click', () => { const [k, n] = b.dataset.lb.split(':'); this.list = this.sets[k]; this.open(+n, b); });
     $('#lbClose').addEventListener('click', () => this.close());
     $('#lbPrev').addEventListener('click', () => this.show(this.i - 1)); $('#lbNext').addEventListener('click', () => this.show(this.i + 1));
     $('#lightbox').addEventListener('click', (e) => { if (e.target.id === 'lightbox') this.close(); });
@@ -2141,6 +2251,28 @@ const Art = {
     im.src = a.src; im.width = a.w; im.height = a.h; im.alt = a.cap; $('#lbCap').textContent = a.cap; $('#lbPrev').hidden = $('#lbNext').hidden = n < 2; },
   open(i, from) { this.from = from; this.show(i); $('#lightbox').hidden = false; document.documentElement.classList.add('lb-open'); $('#lbClose').focus(); },
   close() { $('#lightbox').hidden = true; document.documentElement.classList.remove('lb-open'); this.from?.focus(); },
+};
+// ===================================================================== pages: the Dev Logs and Artwork are their own pages (#devlogs, #artwork)
+const Pages = {
+  IDS: ['devlogs', 'artwork'], cur: 'main',
+  init() {
+    addEventListener('hashchange', () => this.route(true));
+    // a dev-log line that opens a room on the map: go back to the main page first (capture runs before the map's handler)
+    document.addEventListener('click', (e) => { if (this.cur !== 'main' && e.target.closest?.('[data-item]')) { this.show('main'); history.replaceState(null, '', '#roadmap'); } }, true);
+    this.route(false);
+  },
+  route(user) {
+    const h = location.hash.slice(1);
+    if (this.IDS.includes(h)) { this.show(h); scrollTo(0, 0); $('#pg-' + h + ' h2')?.focus({ preventScroll: true }); return; }
+    const was = this.cur; this.show('main');
+    if (was !== 'main' || user) { const t = h && document.getElementById(h); if (t) { t.scrollIntoView(); if (was !== 'main') setTimeout(() => t.scrollIntoView(), 250); } else if (was !== 'main') scrollTo(0, 0); }
+  },
+  show(id) {
+    this.cur = id; $('#mainView').hidden = id !== 'main';
+    for (const p of this.IDS) $('#pg-' + p).hidden = p !== id;
+    for (const a of $$('.links a')) a.classList.toggle('on', a.getAttribute('href') === '#' + id);
+    document.title = id === 'main' ? 'Soles Creatures Mod' : (id === 'devlogs' ? 'Dev Logs' : 'Artwork') + ' \u2013 Soles Creatures Mod';
+  },
 };
 UI.stillSpots = function () {
   const dg = this.dg, v = new THREE.Vector3(), out = {};
