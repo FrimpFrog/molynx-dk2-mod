@@ -193,12 +193,12 @@ namespace {
     }
 
     bool enemyNear(uint8_t *c) {
-        bool near = false;
+        bool isNear = false;
         forEachCreature([&](uint8_t *o) {
-            if (near || at<int32_t>(o, HEALTH) <= 0 || (at<uint32_t>(o, FLAGS1) & (F1_IN_HAND | F1_UNCONSCIOUS))) return;
-            if (isEnemyOf(c, o) && within(c, o, ENEMY_RANGE)) near = true;
+            if (isNear || at<int32_t>(o, HEALTH) <= 0 || (at<uint32_t>(o, FLAGS1) & (F1_IN_HAND | F1_UNCONSCIOUS))) return;
+            if (isEnemyOf(c, o) && within(c, o, ENEMY_RANGE)) isNear = true;
         });
-        return near;
+        return isNear;
     }
 
     // 1) an unconscious creature on a tile within 8 tiles: the Imp's fun_46D810 does the rest
@@ -232,17 +232,17 @@ namespace {
         if (!neutral) return false;
         struct Saved { uint8_t *b; uint16_t v; };
         std::vector<Saved> hidden;
-        int near = 0;
+        int isNear = 0;
         uint8_t *b = thingByTag(at<uint16_t>(neutral, PLAYER_BODY_FIRST));
         for (int guard = 0; b && guard < 4096; ++guard) {
             uint8_t *next = thingByTag(at<uint16_t>(b, NEXT_OWNED));
             if (at<uint32_t>(b, THING_TYPE) == 6 && at<uint16_t>(b, BODY_CLAIM) == 0) {
-                if (within(c, b, SEARCH_RANGE) && tileIsOurs(c, b) && !beingDragged(b)) ++near;
+                if (within(c, b, SEARCH_RANGE) && tileIsOurs(c, b) && !beingDragged(b)) ++isNear;
                 else hidden.push_back({b, 0});
             }
             b = next;
         }
-        if (!near) return false;
+        if (!isNear) return false;
         for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = 0xFFFF;
         int r = ((kind_fn) 0x00468520)(c + CSTATE, KIND_BODY, 0x7fffffff);
         for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = h.v;
