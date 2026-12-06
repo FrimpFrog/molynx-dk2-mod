@@ -1,0 +1,421 @@
+//
+// Molynx mod (https://github.com/FrimpFrog/molynx-dk2-mod), GPL-3.0.
+//
+// Sejanus (creature type 52, keeper-owned) drags bodies like an Imp (DKII.EXE 1.70, Flame f6e2a3d).
+// Nothing is copied from the Imp: the patch calls the Imp's own job code on Sejanus's own CState
+// (CCreature +0x24E), so claiming, walking, pick-up, animation, destination and drop are the game's.
+// Only Sejanus (type 52) is touched; every other creature and vanilla data behave as before.
+//
+// What the game does for an Imp (read in the disassembly, see NOTES.md section 4):
+//   dead body (CDeadBody, thing type 6, on the keeper's land) -> Graveyard
+//       sub_468520(kind 12) -> sub_46D3C0 scans the neutral player's body list, claims a task of kind
+//       12 in the player's MyTaskStack and starts state 40 (0x28, sub_4678A0), which picks the body up
+//       (CCreature::sub_48B4A0) and starts state 41 (0x29), carrying it to a Graveyard slot.
+//   unconscious creature (flag 0x200000, health > 0) on the keeper's land
+//       -> enemy: Prison, ally: his Lair. CState::fun_46D810(tileX, tileY, tile) claims a task of kind 13
+//       and starts state 42 (0x2A, sub_467D00); sub_46E610 picks him up and starts 43 (Prison) or 45 (Lair).
+//   No room, or room full: the game's own functions fail and he leaves the body (as Imps do).
+//
+// What this patch adds, on Sejanus only (a wrapper around the creature tick, vtable +0x14):
+//   1. When he is free (idle / doing nothing / wandering), not possessed, not held, not fighting and no
+//      enemy is within 6 tiles, about every 2 s it looks for a body within 8 tiles and asks the game's
+//      Imp code to take it (unconscious creature: fun_46D810 on its tile; dead body: sub_468520(12), with
+//      bodies farther than 8 tiles hidden from that scan for the duration of the call).
+//   2. Fighting always wins: if he is dragging or carrying and his state group is the fight group (0x16),
+//      or he is possessed or held, or any state outside the Imp carry states takes over, the patch drops
+//      the body (sub_48B500 / sub_48B3A0, as the game does when an Imp is hit), frees his task slot and
+//      restores will-fight / will-be-attacked.
+//   3. The Imp's carry states end in state 10 (the Imp's idle, which looks for digging and claiming jobs).
+//      Sejanus is moved to the normal idle (state 1) the moment he lands in 10, 11 or 12, so he never digs,
+//      claims or reinforces.
+//   Two creatures never share a body: the game's own claim (MyTaskStack task + the claimant check in
+//   fun_46D810 / sub_46D3C0, where the closer creature takes over) does that.
+//
+// Hooks (address: expected -> new)
+//   0x0066D538  CCreature vtable +0x14 (tick): 0x00488930, or the hook molynx_abilities already put there
+//               -> sejanusTick (calls the previous one first)
+// Game functions called (every prologue is byte-checked first; if any differs, nothing is patched):
+//   0x0046D810 fun_46D810, 0x00468520 sub_468520, 0x0048B500 stop dragging, 0x0048B3A0 drop carried,
+//   0x00508040 task free, 0x00508110 task claimant, 0x00476D30 setCurrentState, 0x00478050 state group,
+//   0x00517490 game tick, 0x004BF3D0 isAlly, 0x0048DF10 / 0x0048DFA0 setWillFight / setWillBeAttacked.
+//   0x005255C8, 0x0052564B  call 0x00511180 (before _loadSaveFile / loadLevel) -> onWorldLoad (clears job maps)
+//   0x0048C234  B3 13 6A 13 88 5C 24 14 (drag anim slot 0x13) -> jmp dragAnimCave: type 52 uses slot 0x12
+//
+
+#include <Windows.h>
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+#include "patches/sejanus_drag.h"
+#include "patches/molynx_creatures.h"
+
+namespace {
+    namespace mc = patch::molynx_creatures;
+
+    constexpr uint8_t T_SEJANUS = 52;
+    constexpr int32_t TILE = 4096;
+    constexpr int32_t SEARCH_RANGE = 8 * TILE, ENEMY_RANGE = 6 * TILE;
+    constexpr uint32_t TRY_SECONDS = 2, GRACE_SECONDS = 3;
+
+    enum : uint32_t {
+        TAG = 0x04, NEXT_OWNED = 0x10 /*u16, player's body list*/, THING_TYPE = 0x12, POS = 0x1A, OWNER = 0x28,
+        PLAYER = 0x2A, HEALTH = 0x40, CSTATE = 0x24E, STATE_ID = 0x25E, TYPE = 0x36F, CARRYING = 0x3C3 /*u16*/,
+        DRAGGING = 0x3C5 /*u16*/, BEING_DRAGGED_MARK = 0x3B9 /*u16 (the Imp code requires 0)*/,
+        FLAGS1 = 0x3E6, FLAGS2 = 0x3EA, FROZEN = 0x447, CHICKEN = 0x44B, COUNTDOWN = 0x4B3, FIGHT_TARGET = 0x502,
+        BODY_CLAIM = 0x132 /*CDeadBody u16, sub_46D3C0 skips bodies where it is not 0*/,
+        PLAYER_BODY_FIRST = 0x12 /*neutral CPlayer: first dead body tag*/, PLAYER_TASKS = 0x1105,
+        // CState fields (CState = creature + CSTATE)
+        CS_TASK_ID = 0x8A /*u16*/, CS_UTILITY_STATE = 0xDF,
+        CS_ROOM_CACHE_LAIR = 0x105, CS_ROOM_CACHE_PRISON = 0x10F /*u32 flags, zeroed by CState::fun_476FC0 every tick*/,
+        RECORD = 0x370 /*creature record pointer*/, REC_FLAGS = 0x686 /*bit 0: idle_1 sends him to state 10*/,
+    };
+    constexpr uint32_t F1_IN_HAND = 0x1, F1_POSSESSED = 0x80, F1_LEAVING = 0x4000, F1_UNCONSCIOUS = 0x200000,
+                       F2_KNOCKED_OUT = 0x400;
+    constexpr int GROUP_FIGHTING = 0x16, GROUP_IMPRISONED = 0xE;
+    constexpr uint32_t ST_BODY_FIRST = 0x28, ST_BODY_LAST = 0x31;   // Imp task states 40..49
+    constexpr int KIND_BODY = 12;                                    // sub_468520 kind: dead body
+
+    typedef int (__thiscall *tick_fn)(void *c);
+    typedef uint32_t (__thiscall *game_tick_fn)(void *world);
+    typedef int (__thiscall *state_group_fn)(void *cstate);
+    typedef int (__thiscall *set_state_fn)(void *cstate, int id, int unused);          // 0x00476D30
+    typedef int (__thiscall *rescue_fn)(void *cstate, int tx, int ty, void *tile);      // 0x0046D810, ret 0xC
+    typedef int (__thiscall *kind_fn)(void *cstate, int kind, int maxDist);             // 0x00468520, ret 8
+    typedef int (__thiscall *drop_fn)(void *c);                                         // 0x0048B500 / 0x0048B3A0
+    typedef void (__thiscall *task_free_fn)(void *tasks, uint32_t id);                  // 0x00508040
+    typedef uint16_t (__thiscall *claimant_fn)(void *tasks, uint32_t id, uint32_t a, uint32_t b);   // 0x00508110, ret 0xC
+    typedef void (__thiscall *flag_fn)(void *c, int on);                                // 0x0048DF10 / 0x0048DFA0
+    typedef void *(__thiscall *tile_at_fn)(void *world, int32_t *pos);                  // CWorld vtable +0x1D4
+    typedef int (__thiscall *thing_bool_fn)(void *thing);                               // thing vtable +0x74
+
+    void **const g_pWorld = (void **) 0x006E5050;
+    uint8_t *const g_sceneObjectsPresent = (uint8_t *) 0x006ED540;
+    uint8_t **const g_sceneObjects = (uint8_t **) 0x006EE540;
+    uint16_t neutralPlayer() { return *(uint16_t *) 0x006F2548; }
+    uint16_t goodPlayer() { return *(uint16_t *) 0x006F254C; }
+    uint32_t ticksPerSecond() { uint32_t t = *(uint32_t *) 0x006F2590; return t ? t : 4; }
+
+    template<class T> T &at(uint8_t *p, uint32_t off) { return *(T *) (p + off); }
+    void **vtable(void *obj) { return *(void ***) obj; }
+    void *world() { return *g_pWorld; }
+    uint32_t gameTick() { void *w = world(); return w ? ((game_tick_fn) 0x00517490)(w) : 0; }
+    uint8_t *thingByTag(uint32_t tag) {
+        tag &= 0xFFFF;
+        return (tag && tag < 4096 && g_sceneObjectsPresent[tag]) ? g_sceneObjects[tag] : nullptr;
+    }
+    uint8_t *creatureByTag(uint32_t tag) {
+        uint8_t *t = thingByTag(tag);
+        return (t && at<uint32_t>(t, THING_TYPE) == 0) ? t : nullptr;
+    }
+    // MyMapElement* of a position (CWorld vtable +0x1D4); its +8 low 12 bits are the owning player
+    uint8_t *tileAt(int32_t *pos) {
+        void *w = world();
+        return w ? (uint8_t *) ((tile_at_fn) vtable(w)[0x1D4 / 4])(w, pos) : nullptr;
+    }
+    bool beingDragged(uint8_t *thing) { return ((thing_bool_fn) vtable(thing)[0x74 / 4])(thing) != 0; }
+
+    template<class F> void forEachCreature(F f) {   // as MyCreatureCollection::tick walks its 8 lists
+        void *w = world();
+        if (!w) return;
+        uint8_t *coll = (uint8_t *) w + 8;
+        for (int list = 0; list < 8; ++list) {
+            uint16_t tag = at<uint16_t>(coll, 2 * list);
+            for (int guard = 0; tag != 0 && tag < 4096 && guard < 4096; ++guard) {
+                uint8_t *c = g_sceneObjects[tag];
+                if (!c) break;
+                uint16_t next = at<uint16_t>(c, 0x08);
+                if (at<uint32_t>(c, THING_TYPE) == 0) f(c);
+                tag = next;
+            }
+        }
+    }
+
+    int stateGroup(uint8_t *c) { return ((state_group_fn) 0x00478050)(c + CSTATE); }
+    int64_t dist2(uint8_t *a, uint8_t *b) {
+        int64_t dx = (int64_t) at<int32_t>(a, POS) - at<int32_t>(b, POS);
+        int64_t dy = (int64_t) at<int32_t>(a, POS + 4) - at<int32_t>(b, POS + 4);
+        return dx * dx + dy * dy;
+    }
+    bool within(uint8_t *a, uint8_t *b, int32_t r) { return dist2(a, b) <= (int64_t) r * r; }
+
+    bool isKeeperOwned(uint8_t *c) {
+        uint16_t o = at<uint16_t>(c, OWNER);
+        return o != 0 && o != goodPlayer() && o != neutralPlayer();
+    }
+    bool isEnemyOf(uint8_t *self, uint8_t *o) {
+        if (o == self) return false;
+        uint16_t own = at<uint16_t>(o, OWNER), mine = at<uint16_t>(self, OWNER);
+        if (own == mine || own == neutralPlayer() || own == 0 || own >= 4096 || !g_sceneObjectsPresent[own]) return false;
+        void *player = at<void *>(self, PLAYER);
+        return !(player && ((int (__thiscall *)(void *, uint32_t)) 0x004BF3D0)(player, own));   // CPlayer::isAlly
+    }
+
+    // the state he is heading for: while walking (enRoute 6..9) the target is in CState +0xDF, as in sub_4647D0
+    uint32_t effectiveState(uint8_t *c) {
+        uint32_t st = at<uint32_t>(c, STATE_ID);
+        if (st >= 6 && st <= 9) st = at<uint32_t>(c + CSTATE, CS_UTILITY_STATE);
+        return st;
+    }
+    bool isFreeState(uint32_t st) {   // idle_1, doingNothing_2..5, wandering_86/87, idle_90 (as the Goblin patch)
+        return st == 1 || st == 2 || st == 3 || st == 4 || st == 5 || st == 86 || st == 87 || st == 90;
+    }
+    bool inCarryState(uint32_t st) { return st >= ST_BODY_FIRST && st <= ST_BODY_LAST; }
+
+    std::unordered_map<uint16_t, uint32_t> g_active;   // by tag: game tick + 1 when the patch started a job
+    std::unordered_map<uint16_t, uint32_t> g_lastTry;  // by tag: game tick + 1
+    uint32_t g_lastTick = 0;
+    tick_fn g_prevTick = nullptr;
+
+    // Give the body up and free his task slot (what the game does piece by piece when an Imp is hit or possessed).
+    void abortJob(uint8_t *c, const char *why) {
+        uint8_t *cs = c + CSTATE;
+        if (at<uint16_t>(c, DRAGGING)) ((drop_fn) 0x0048B500)(c);
+        if (at<uint16_t>(c, CARRYING) && g_active.count(at<uint16_t>(c, TAG))) ((drop_fn) 0x0048B3A0)(c);   // never plain gold
+        // Free the task slot only while it is still HIS claim: after pick-up CState +0x8A holds the kind
+        // constant 0xC/0xD (not an id), and a closer Imp may have taken the claim over. fun_508110 returns
+        // the claimant tag of the slot, 0 when it is free or does not match.
+        uint16_t task = at<uint16_t>(cs, CS_TASK_ID);
+        uint8_t *player = at<uint8_t *>(c, PLAYER);
+        void *tasks = player ? at<void *>(player, PLAYER_TASKS) : nullptr;
+        if (task && tasks && ((claimant_fn) 0x00508110)(tasks, task, 0, 0) == at<uint16_t>(c, TAG))
+            ((task_free_fn) 0x00508040)(tasks, task);
+        at<uint16_t>(cs, CS_TASK_ID) = 0;
+        ((flag_fn) 0x0048DF10)(c, 1);   // setWillFight(1)
+        ((flag_fn) 0x0048DFA0)(c, 1);   // setWillBeAttacked(1)
+        g_active.erase(at<uint16_t>(c, TAG));
+        mc::log("Sejanus %u gives up his body job: %s", (unsigned) at<uint16_t>(c, TAG), why);
+    }
+
+    bool tileIsOurs(uint8_t *c, uint8_t *thing) {   // the Imp code only works on the keeper's own land
+        uint8_t *t = tileAt((int32_t *) (thing + POS));
+        return t && (at<uint16_t>(t, 8) & 0xFFF) == at<uint16_t>(c, OWNER);
+    }
+
+    bool enemyNear(uint8_t *c) {
+        bool near = false;
+        forEachCreature([&](uint8_t *o) {
+            if (near || at<int32_t>(o, HEALTH) <= 0 || (at<uint32_t>(o, FLAGS1) & (F1_IN_HAND | F1_UNCONSCIOUS))) return;
+            if (isEnemyOf(c, o) && within(c, o, ENEMY_RANGE)) near = true;
+        });
+        return near;
+    }
+
+    // 1) an unconscious creature on a tile within 8 tiles: the Imp's fun_46D810 does the rest
+    //    Up to 4 candidates are tried (one that cannot be taken, e.g. no Prison, must not hide the others).
+    bool tryCreature(uint8_t *c) {
+        uint8_t *found[4];
+        int n = 0;
+        forEachCreature([&](uint8_t *o) {
+            if (n >= 4 || o == c) return;
+            if (!(at<uint32_t>(o, FLAGS1) & F1_UNCONSCIOUS) || at<int32_t>(o, HEALTH) <= 0) return;
+            if (at<uint16_t>(o, BEING_DRAGGED_MARK)) return;
+            if (!within(c, o, SEARCH_RANGE) || beingDragged(o) || !tileIsOurs(c, o)) return;
+            found[n++] = o;
+        });
+        for (int i = 0; i < n; ++i) {
+            void *tile = tileAt((int32_t *) (found[i] + POS));
+            int tx = at<int32_t>(found[i], POS) >> 12, ty = at<int32_t>(found[i], POS + 4) >> 12;
+            // fun_46D810 reads "room lookup cached" flags that CState::fun_476FC0 clears at the top of every
+            // state dispatch; we call it outside that dispatch, so clear them ourselves (no stale room tag)
+            at<uint32_t>(c, CSTATE + CS_ROOM_CACHE_LAIR) = 0;
+            at<uint32_t>(c, CSTATE + CS_ROOM_CACHE_PRISON) = 0;
+            if (((rescue_fn) 0x0046D810)(c + CSTATE, tx, ty, tile) != 0) return true;
+        }
+        return false;
+    }
+
+    // 2) a dead body within 8 tiles: sub_468520(12) looks at every body of the keeper's land, so bodies
+    //    outside the range get CDeadBody +0x132 set for the call (sub_46D3C0 skips those) and it is put back.
+    bool tryBody(uint8_t *c) {
+        uint8_t *neutral = thingByTag(neutralPlayer());
+        if (!neutral) return false;
+        struct Saved { uint8_t *b; uint16_t v; };
+        std::vector<Saved> hidden;
+        int near = 0;
+        uint8_t *b = thingByTag(at<uint16_t>(neutral, PLAYER_BODY_FIRST));
+        for (int guard = 0; b && guard < 4096; ++guard) {
+            uint8_t *next = thingByTag(at<uint16_t>(b, NEXT_OWNED));
+            if (at<uint32_t>(b, THING_TYPE) == 6 && at<uint16_t>(b, BODY_CLAIM) == 0) {
+                if (within(c, b, SEARCH_RANGE) && tileIsOurs(c, b) && !beingDragged(b)) ++near;
+                else hidden.push_back({b, 0});
+            }
+            b = next;
+        }
+        if (!near) return false;
+        for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = 0xFFFF;
+        int r = ((kind_fn) 0x00468520)(c + CSTATE, KIND_BODY, 0x7fffffff);
+        for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = h.v;
+        return r != 0;
+    }
+
+    bool canLook(uint8_t *c) {
+        if (at<int32_t>(c, HEALTH) <= 0 || !isKeeperOwned(c)) return false;
+        if (at<uint32_t>(c, FLAGS1) & (F1_IN_HAND | F1_POSSESSED | F1_UNCONSCIOUS | F1_LEAVING)) return false;
+        if (at<uint32_t>(c, FLAGS2) & F2_KNOCKED_OUT) return false;
+        if (at<uint16_t>(c, FROZEN) || at<uint16_t>(c, CHICKEN) || at<uint32_t>(c, COUNTDOWN)) return false;
+        if (at<uint16_t>(c, DRAGGING) || at<uint16_t>(c, CARRYING)) return false;
+        int g = stateGroup(c);
+        if (g == GROUP_FIGHTING || g == GROUP_IMPRISONED) return false;
+        if (at<uint16_t>(c, FIGHT_TARGET)) {
+            uint8_t *t = creatureByTag(at<uint16_t>(c, FIGHT_TARGET));
+            if (t && at<int32_t>(t, HEALTH) > 0 && isEnemyOf(c, t)) return false;
+        }
+        return isFreeState(effectiveState(c));
+    }
+
+    void sejanusTick(uint8_t *c) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        // record flag +0x686 bit 0 makes idle_1 send him to state 10 every tick (1 -> 10 -> 1 loop): do nothing
+        uint8_t *rec = at<uint8_t *>(c, RECORD);
+        if (rec && (at<uint32_t>(rec, REC_FLAGS) & 1)) {
+            static bool logged = false;
+            if (!logged) { logged = true; mc::log("Sejanus %u: record +0x686 bit 0 is set, body dragging is off for him", (unsigned) tag); }
+            return;
+        }
+        uint32_t now = gameTick();
+        uint32_t st = at<uint32_t>(c, STATE_ID);
+        bool active = g_active.count(tag) != 0;
+        // only DRAGGING counts: CARRYING (+0x3C3) is also ordinary carried gold, which must never be dropped
+        bool holding = at<uint16_t>(c, DRAGGING) != 0;
+        uint32_t flags1 = at<uint32_t>(c, FLAGS1);
+
+        // fighting, possession, being picked up: the job ends at once
+        if ((active || holding) && ((flags1 & (F1_POSSESSED | F1_IN_HAND | F1_LEAVING)) || stateGroup(c) == GROUP_FIGHTING
+                                    || at<int32_t>(c, HEALTH) <= 0)) {
+            abortJob(c, "fight, possession or hand");
+            return;
+        }
+        // the Imp's carry states end in state 10 (the Imp's idle, with digging and claiming): never for him
+        if (st == 10 || st == 11 || st == 12) {
+            if (active || holding) abortJob(c, "carry finished");
+            ((set_state_fn) 0x00476D30)(c + CSTATE, 1, 0);
+            return;
+        }
+        if (active) {
+            bool grace = now + 1 - g_active[tag] < GRACE_SECONDS * ticksPerSecond();
+            if (!grace && !inCarryState(effectiveState(c))) abortJob(c, "another state took over");
+            return;
+        }
+        if (holding) { abortJob(c, "dragging a body without a job"); return; }
+        auto it = g_lastTry.find(tag);
+        if (it != g_lastTry.end() && now + 1 - it->second < TRY_SECONDS * ticksPerSecond()) return;
+        if (!canLook(c) || enemyNear(c)) return;
+        g_lastTry[tag] = now + 1;
+        bool started = tryCreature(c) || tryBody(c);
+        if (started) {
+            g_active[tag] = now + 1;
+            mc::log("Sejanus %u starts dragging a body (tick %u)", (unsigned) tag, (unsigned) now);
+        }
+    }
+
+    void resetState() { g_active.clear(); g_lastTry.clear(); g_lastTick = 0; }
+
+    // replaces `call 0x511180` (CWorld::fun_511180, ret, no stack args) in CGameComponent::mainGuiLoop, which runs
+    // right before BOTH CWorld::loadLevel (0x52564B) and CWorld::_loadSaveFile (0x5255C8)
+    void __fastcall onWorldLoad(void *world, void *) {
+        resetState();
+        ((void (__thiscall *)(void *)) 0x00511180)(world);
+    }
+
+    // The animation cave. At 0x0048C234 CCreature::sub_48BE50 (dragging branch) has
+    //   B3 13 | 6A 13 | 88 5C 24 14     mov bl,0x13 ; push 0x13 ; mov [esp+0x14],bl      (slot 0x13 = Drink)
+    // and continues at 0x0048C23C (call 0x494860). esi = creature, ecx = record (kept), eax/edx dead there.
+    // Type 52 uses slot 0x12 (Unused18) instead; everyone else keeps 0x13.
+    __declspec(naked) void dragAnimCave() {
+        __asm {
+            mov bl, 0x13
+            cmp byte ptr [esi + 0x36F], 52
+            jne L
+            mov bl, 0x12
+        L:
+            movzx eax, bl
+            push eax
+            mov [esp + 0x14], bl
+            push 0x0048C23C
+            ret
+        }
+    }
+
+    int __fastcall creatureTick(uint8_t *c, void *) {
+        int alive = g_prevTick(c);
+        if (!alive || c[TYPE] != T_SEJANUS) return alive;
+        uint32_t now = gameTick();
+        if (now < g_lastTick) resetState();   // safety net (the load hooks do the real work)
+        g_lastTick = now;
+        sejanusTick(c);
+        return alive;
+    }
+
+    bool writeBytes(uintptr_t where, const uint8_t *bytes, size_t n) {
+        DWORD old;
+        if (!VirtualProtect((void *) where, n, PAGE_EXECUTE_READWRITE, &old)) return false;
+        memcpy((void *) where, bytes, n);
+        VirtualProtect((void *) where, n, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), (void *) where, n);
+        return true;
+    }
+
+    bool prologue(uintptr_t at, std::initializer_list<uint8_t> expect, const char *what) {
+        std::vector<uint8_t> e(expect);
+        if (memcmp((void *) at, e.data(), e.size()) != 0) {
+            mc::log("NOT patched (sejanus drag): %s at %08X differs from the game's 1.70 bytes", what, (unsigned) at);
+            return false;
+        }
+        return true;
+    }
+}
+
+void patch::sejanus_drag::init() {
+    bool ok = true;
+    ok &= prologue(0x0046D810, {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x64, 0x53, 0x56}, "CState::fun_46D810");
+    ok &= prologue(0x00468520, {0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x10, 0x25}, "CState::sub_468520");
+    ok &= prologue(0x0048B500, {0x55, 0x8B, 0xE9, 0x56, 0x57, 0x66, 0x8B, 0x85}, "CCreature::sub_48B500");
+    ok &= prologue(0x0048B3A0, {0x83, 0xEC, 0x0C, 0x55, 0x8B, 0xE9, 0x56, 0x57}, "CCreature::sub_48B3A0");
+    ok &= prologue(0x00508040, {0x8B, 0x54, 0x24, 0x04, 0x53, 0x8B, 0xC2, 0x25}, "MyTaskStack::sub_508040");
+    ok &= prologue(0x00476D30, {0x83, 0xEC, 0x10, 0x53, 0x55, 0x56, 0x8B, 0xF1}, "CState::setCurrentState");
+    ok &= prologue(0x0048DF10, {0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x8A, 0x81}, "CCreature::setWillFight");
+    ok &= prologue(0x0048DFA0, {0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x8A, 0x81}, "CCreature::setWillBeAttacked");
+    ok &= prologue(0x00508110, {0x8B, 0x54, 0x24, 0x04, 0x8B, 0xC2, 0x25, 0xFF}, "MyTaskStack::fun_508110");
+    ok &= prologue(0x00478050, {0x8B, 0x41, 0x10, 0x33, 0xD2, 0x8D, 0x04, 0x80}, "CState::state group");
+    ok &= prologue(0x00517490, {0x8B, 0x41, 0x04, 0x8B, 0x40, 0x04, 0xC3, 0x90}, "CWorld::game tick");
+    ok &= prologue(0x004BF3D0, {0x8B, 0x44, 0x24, 0x04, 0x66, 0x3B, 0x41, 0x04}, "CPlayer::isAlly");
+    if (!ok) { mc::log("sejanus drag: NOT patched at all"); return; }
+
+    // the tick slot holds the game's 0x00488930, or molynx_abilities' hook (outside the game image)
+    uint32_t cur = *(uint32_t *) 0x0066D538;
+    bool game = cur == 0x00488930, hooked = cur != 0 && (cur < 0x00400000 || cur >= 0x00800000);
+    if (!game && !hooked) { mc::log("NOT patched sejanus drag: CCreature tick slot holds %08X", (unsigned) cur); return; }
+    g_prevTick = (tick_fn) (uintptr_t) cur;
+    uint32_t hook = (uint32_t) (uintptr_t) creatureTick;
+    if (!writeBytes(0x0066D538, (uint8_t *) &hook, 4)) { mc::log("NOT patched sejanus drag: VirtualProtect failed on the tick slot"); return; }
+
+    // new level / loaded save: forget the job maps (the call sites are byte-checked: call 0x511180)
+    int loads = 0;
+    for (uintptr_t site : {(uintptr_t) 0x005255C8, (uintptr_t) 0x0052564B}) {
+        uint8_t expect[5] = {0xE8}, now5[5];
+        uint32_t rel = (uint32_t) (0x00511180 - (site + 5));
+        memcpy(expect + 1, &rel, 4);
+        if (memcmp((void *) site, expect, 5) != 0) { mc::log("NOT patched (sejanus drag): world-load call at %08X differs", (unsigned) site); continue; }
+        now5[0] = 0xE8;
+        uint32_t rel2 = (uint32_t) ((uintptr_t) onWorldLoad - (site + 5));
+        memcpy(now5 + 1, &rel2, 4);
+        if (writeBytes(site, now5, 5)) ++loads;
+    }
+
+    // dragging animation: Sejanus uses slot 0x12 (Unused18), everyone else stays on 0x13 (Drink)
+    int anim = 0;
+    {
+        const uint8_t expect[8] = {0xB3, 0x13, 0x6A, 0x13, 0x88, 0x5C, 0x24, 0x14};
+        if (memcmp((void *) 0x0048C234, expect, 8) != 0) {
+            mc::log("NOT patched (sejanus drag): drag animation bytes at 0048C234 differ; he plays his Drink clip");
+        } else {
+            uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+            uint32_t rel = (uint32_t) ((uintptr_t) dragAnimCave - (0x0048C234 + 5));
+            memcpy(jmp + 1, &rel, 4);
+            if (writeBytes(0x0048C234, jmp, 8)) anim = 1;
+        }
+    }
+    mc::log("sejanus drag: tick hook 1/1, world-load hooks %d/2, drag animation slot hook %d/1 patched (chained after %s), "
+            "12 game functions byte-checked", loads, anim, game ? "the game's tick" : "molynx_abilities");
+}
