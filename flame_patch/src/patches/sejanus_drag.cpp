@@ -58,6 +58,8 @@
 
 #include <Windows.h>
 #include <cstdint>
+#include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -107,6 +109,9 @@ namespace {
     typedef void (__thiscall *task_free_fn)(void *tasks, uint32_t id);                  // 0x00508040
     typedef uint16_t (__thiscall *claimant_fn)(void *tasks, uint32_t id, uint32_t a, uint32_t b);   // 0x00508110, ret 0xC
     typedef int (__thiscall *low_health_fn)(void *c);                                   // 0x00488840
+    typedef int (__thiscall *find_task_fn)(void *tasks, uint32_t kind, uint16_t *tile, uint16_t *outId);   // 0x00508200, ret 0xC (diagnostics only)
+    typedef int (__thiscall *route_fn)(void *cstate, void *pos, int flags);              // 0x00471630, ret 8 (the game's own path test; diagnostics only)
+    typedef int (__thiscall *count_rooms_fn)(void *player, uint32_t roomType);           // 0x004C5FD0, ret 4 (diagnostics only)
     typedef void (__thiscall *flag_fn)(void *c, int on);                                // 0x0048DF10 / 0x0048DFA0
     typedef void *(__thiscall *tile_at_fn)(void *world, int32_t *pos);                  // CWorld vtable +0x1D4
     typedef int (__thiscall *thing_bool_fn)(void *thing);                               // thing vtable +0x74
@@ -217,7 +222,11 @@ namespace {
     std::unordered_map<uint16_t, uint16_t> g_fightTarget;   // by tag: the enemy he is fighting (while in the fight group)
     std::unordered_map<uint16_t, uint32_t> g_inFight;  // by tag: present while he was in the fight group last tick
     std::unordered_map<uint16_t, uint32_t> g_skipScan, g_skipLog;   // by tag: game tick + 1 of the last scan / log line
+    std::unordered_map<uint16_t, int> g_winLines;      // by tag: look lines logged in the current post-fight window (max 10)
+    std::unordered_map<uint16_t, uint32_t> g_winLast;  // by tag: game tick + 1 of the last window line
+    constexpr int MAX_WINDOW_LINES = 10;
     int g_seenCreatures = 0, g_seenBodies = 0;         // candidates the last look found (for the "no room" line)
+    char g_refusal[480] = "";                          // why the game refused the candidates of the last look (diagnostics)
     uint32_t g_lastTick = 0;
     tick_fn g_prevTick = nullptr;
 
@@ -289,12 +298,155 @@ namespace {
         return n;
     }
 
+    void describe(const StateSnap &sn, char *buf, size_t n) {
+        snprintf(buf, n, "state %u, target state %u, group %d: %s", (unsigned) sn.st, (unsigned) sn.target, sn.group, sn.what);
+    }
+
+    // ---- Why the game refused a candidate (read after fun_46D810 returned 0; nothing is changed) ----
+    // fun_46D810 caches its room checks in CState: +0x105 = 1 and +0x109 = Lair code, +0x10F = 1 and +0x113 = Prison code
+    // (read at 0x46D8DF..0x46D9D2). Codes (0x46D852..0x46D9C0): 0 no such room and none available to build,
+    // 1 none built but available, 2 a room with space exists but fun_4C6610 failed (no route from him, or not ready),
+    // 3 every such room is full (fun_4C6510), 4 fine. Messages 0x29 / 0x2B / 0x2A are posted for 1 / 2 / 3.
+    const char *roomCodeText(uint32_t code) {
+        switch (code) {
+            case 0: return "none built and none available";
+            case 1: return "none built (available to build)";
+            case 2: return "has space but no route from him / not ready";
+            case 3: return "all full";
+            case 4: return "ok";
+            default: return "?";
+        }
+    }
+    void appendText(char *buf, size_t n, const char *fmt, ...) {
+        size_t len = strlen(buf);
+        if (len + 1 >= n) return;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf + len, n - len, fmt, ap);
+        va_end(ap);
+        buf[n - 1] = 0;   // msvcrt may not terminate on truncation
+    }
+    // Every fallen-looking creature within 8 tiles, with each raw fact a filter reads (max 6), so the log
+    // shows exactly which filter turns each one down: F1 0x200000, F2 0x400, health, +0x3B9 mark,
+    // vtable dragged, tile owner.
+    void fallenText(uint8_t *c, char *buf, size_t n) {
+        int shown = 0;
+        buf[0] = 0;
+        forEachCreature([&](uint8_t *o) {
+            if (o == c || shown >= 6 || !within(c, o, SEARCH_RANGE)) return;
+            uint32_t f1 = at<uint32_t>(o, FLAGS1), f2 = at<uint32_t>(o, FLAGS2);
+            int32_t hp = at<int32_t>(o, HEALTH);
+            if (!(f1 & F1_UNCONSCIOUS) && !(f2 & F2_KNOCKED_OUT) && hp > 0) return;
+            uint8_t *t = tileAt((int32_t *) (o + POS));
+            appendText(buf, n, "#%u type %u: f1unc %d, f2ko %d, hp %d, mark %u, dragged %d, tile owner %u; ",
+                       (unsigned) at<uint16_t>(o, TAG), (unsigned) at<uint8_t>(o, TYPE), (f1 & F1_UNCONSCIOUS) ? 1 : 0,
+                       (f2 & F2_KNOCKED_OUT) ? 1 : 0, (int) hp, (unsigned) at<uint16_t>(o, BEING_DRAGGED_MARK),
+                       beingDragged(o) ? 1 : 0, t ? (unsigned) (at<uint16_t>(t, 8) & 0xFFF) : 0xFFFFu);
+            ++shown;
+        });
+    }
+    int tilesX10(int64_t d2) {   // distance in tenths of a tile from a squared distance in 1/4096 tile units
+        double d = sqrt((double) d2) / (double) TILE;
+        return (int) (d * 10.0 + 0.5);
+    }
+    void describeRefusal(uint8_t *c, uint8_t *o) {
+        uint8_t *cs = c + CSTATE;
+        bool mine = at<uint16_t>(o, OWNER) == at<uint16_t>(c, OWNER);
+        int32_t tx = at<int32_t>(o, POS) >> 12, ty = at<int32_t>(o, POS + 4) >> 12;
+        appendText(g_refusal, sizeof g_refusal, "#%u %s at %d,%d: ", (unsigned) at<uint16_t>(o, TAG), mine ? "own creature" : "enemy", tx, ty);
+        if (mine) {
+            if (at<uint16_t>(o, 0x3B7)) appendText(g_refusal, sizeof g_refusal, "has a Lair; ");
+            else if (at<uint32_t>(cs, CS_ROOM_CACHE_LAIR) == 1)
+                appendText(g_refusal, sizeof g_refusal, "Lair %s; ", roomCodeText(at<uint32_t>(cs, 0x109)));
+        } else if (at<uint32_t>(cs, CS_ROOM_CACHE_PRISON) == 1) {
+            appendText(g_refusal, sizeof g_refusal, "Prison %s; ", roomCodeText(at<uint32_t>(cs, 0x113)));
+        }
+        int route = ((route_fn) 0x00471630)(cs, o + POS, 0x80);
+        appendText(g_refusal, sizeof g_refusal, "path %s; ", route ? "ok" : "NONE (tile blocked or no route)");
+        uint8_t *player = at<uint8_t *>(c, PLAYER);
+        void *tasks = player ? at<void *>(player, PLAYER_TASKS) : nullptr;
+        uint16_t tile[2] = {(uint16_t) tx, (uint16_t) ty}, id = 0;
+        if (tasks && ((find_task_fn) 0x00508200)(tasks, 13, tile, &id)) {
+            uint16_t cl = ((claimant_fn) 0x00508110)(tasks, id, 0, 0);
+            uint8_t *who = cl ? creatureByTag(cl) : nullptr;
+            if (who) appendText(g_refusal, sizeof g_refusal, "task claimed by creature %u (type %u, %d.%d tiles from the body, he is %d.%d away); ",
+                                (unsigned) cl, (unsigned) who[TYPE], tilesX10(dist2(who, o)) / 10, tilesX10(dist2(who, o)) % 10,
+                                tilesX10(dist2(c, o)) / 10, tilesX10(dist2(c, o)) % 10);
+            else appendText(g_refusal, sizeof g_refusal, "task exists, unclaimed; ");
+        } else {
+            appendText(g_refusal, sizeof g_refusal, "no task; ");
+        }
+        if (!mine) appendText(g_refusal, sizeof g_refusal, "priority bit %s; ", at<uint16_t>(o, 0x3F7) ? "set" : "clear");
+    }
+
+    // One line of facts about everything around him, so that "nothing started" is never a mystery.
+    void funnelText(uint8_t *c, char *buf, size_t n) {
+        int uncAll = 0, uncNear = 0, uncLand = 0, uncRoom = 0, enemies = 0;
+        int64_t best = -1;
+        uint8_t *bestC = nullptr;
+        forEachCreature([&](uint8_t *o) {
+            if (o == c) return;
+            if (at<int32_t>(o, HEALTH) > 0 && (at<uint32_t>(o, FLAGS1) & F1_UNCONSCIOUS)) {
+                ++uncAll;
+                if (!within(c, o, SEARCH_RANGE)) return;
+                ++uncNear;
+                if (at<uint16_t>(o, BEING_DRAGGED_MARK) || beingDragged(o)) ++uncRoom;
+                else if (tileIsOurs(c, o)) ++uncLand;
+                int64_t d = dist2(c, o);
+                if (best < 0 || d < best) { best = d; bestC = o; }
+            } else if (at<int32_t>(o, HEALTH) > 0 && !(at<uint32_t>(o, FLAGS1) & F1_IN_HAND) && isEnemyOf(c, o) && within(c, o, ENEMY_RANGE)) {
+                ++enemies;
+            }
+        });
+        int bodiesNear = 0, bodiesLand = 0, bodiesClaimed = 0, bodiesAll = 0;
+        uint8_t *neutral = thingByTag(neutralPlayer());
+        uint8_t *b = neutral ? thingByTag(at<uint16_t>(neutral, PLAYER_BODY_FIRST)) : nullptr;
+        for (int guard = 0; b && guard < 4096; ++guard) {
+            uint8_t *next = thingByTag(at<uint16_t>(b, NEXT_OWNED));
+            if (at<uint32_t>(b, THING_TYPE) == 6) {
+                ++bodiesAll;
+                if (within(c, b, SEARCH_RANGE)) {
+                    ++bodiesNear;
+                    if (tileIsOurs(c, b)) ++bodiesLand;
+                    if (at<uint16_t>(b, BODY_CLAIM) != 0) ++bodiesClaimed;
+                }
+            }
+            b = next;
+        }
+        snprintf(buf, n, "unconscious: %d anywhere, %d within 8 tiles (%d takeable on his land, %d in a room or being dragged)", uncAll, uncNear, uncLand, uncRoom);
+        if (bestC) {
+            uint8_t *t = tileAt((int32_t *) (bestC + POS));
+            appendText(buf, n, ", nearest #%u %d.%d tiles away on a tile owned by player %u (his owner %u)", (unsigned) at<uint16_t>(bestC, TAG),
+                       tilesX10(best) / 10, tilesX10(best) % 10, t ? (unsigned) (at<uint16_t>(t, 8) & 0xFFF) : 0xFFFFu, (unsigned) at<uint16_t>(c, OWNER));
+        }
+        appendText(buf, n, "; dead bodies: %d anywhere, %d within 8 tiles (%d on his land, %d claimed); awake enemies within 6 tiles: %d",
+                   bodiesAll, bodiesNear, bodiesLand, bodiesClaimed, enemies);
+    }
+
+    // In the 10 s after a fight: one line per look (max 10), whatever the outcome.
+    void windowLook(uint8_t *c, uint32_t now, const StateSnap &sn, const char *outcome, bool force) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        int &n = g_winLines[tag];
+        if (n >= MAX_WINDOW_LINES) return;
+        auto last = g_winLast.find(tag);
+        if (!force && last != g_winLast.end() && now + 1 - last->second < SKIP_SCAN_SECONDS * ticksPerSecond()) return;
+        g_winLast[tag] = now + 1;
+        ++n;
+        char facts[420], where[160], fallen[600];
+        funnelText(c, facts, sizeof facts);
+        describe(sn, where, sizeof where);
+        fallenText(c, fallen, sizeof fallen);
+        mc::log("Sejanus %u look %d/%d after the fight (tick %u): %s [%s]; %s; fallen near him: %s", (unsigned) tag, n, MAX_WINDOW_LINES,
+                (unsigned) now, outcome, where, facts, fallen[0] ? fallen : "none");
+    }
+
     // 1) an unconscious creature on a tile within 8 tiles: the Imp's fun_46D810 does the rest
     //    Up to 4 candidates are tried (one that cannot be taken, e.g. no Prison, must not hide the others).
     bool tryCreature(uint8_t *c) {
         uint8_t *found[4];
         int n = collectCreatures(c, found, 4);
         g_seenCreatures = n;
+        g_refusal[0] = 0;
         for (int i = 0; i < n; ++i) {
             void *tile = tileAt((int32_t *) (found[i] + POS));
             int tx = at<int32_t>(found[i], POS) >> 12, ty = at<int32_t>(found[i], POS + 4) >> 12;
@@ -303,6 +455,7 @@ namespace {
             at<uint32_t>(c, CSTATE + CS_ROOM_CACHE_LAIR) = 0;
             at<uint32_t>(c, CSTATE + CS_ROOM_CACHE_PRISON) = 0;
             if (((rescue_fn) 0x0046D810)(c + CSTATE, tx, ty, tile) != 0) return true;
+            describeRefusal(c, found[i]);   // reads the room codes fun_46D810 cached, the path, the task claim
         }
         return false;
     }
@@ -329,6 +482,11 @@ namespace {
         for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = 0xFFFF;
         int r = ((kind_fn) 0x00468520)(c + CSTATE, KIND_BODY, 0x7fffffff);
         for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = h.v;
+        if (r == 0) {
+            uint8_t *player = at<uint8_t *>(c, PLAYER);
+            appendText(g_refusal, sizeof g_refusal, "dead body: %d Graveyard room(s) (sub_46D3C0 needs one with space, a route, and a task nobody closer holds); ",
+                       player ? ((count_rooms_fn) 0x004C5FD0)(player, 14) : -1);
+        }
         return r != 0;
     }
 
@@ -389,10 +547,6 @@ namespace {
         return W_NONE;
     }
 
-    void describe(const StateSnap &sn, char *buf, size_t n) {
-        snprintf(buf, n, "state %u, target state %u, group %d: %s", (unsigned) sn.st, (unsigned) sn.target, sn.group, sn.what);
-    }
-
     // At most one scan per second and one line per 10 s: a body is in range but he did not take it, and why.
     void logSkip(uint8_t *c, uint32_t now, const StateSnap &sn, const char *why, bool noRoom, int creatures, int bodies) {
         uint16_t tag = at<uint16_t>(c, TAG);
@@ -411,9 +565,9 @@ namespace {
         char buf[160];
         describe(sn, buf, sizeof buf);
         mc::log("Sejanus %u sees %d unconscious creature(s) and %d dead body(ies) within 8 tiles but %s: %s [%s, mood %u]",
-                (unsigned) tag, creatures, bodies, noRoom ? "the game would not take them (no Prison / Lair / Graveyard room, "
-                "room full or no path)" : "skips them", noRoom ? "no job started" : why, buf,
-                (unsigned) at<uint32_t>(c + CSTATE, CS_MOOD));
+                (unsigned) tag, creatures, bodies, noRoom ? "the game would not take them" : "skips them",
+                noRoom ? "no job started" : why, buf, (unsigned) at<uint32_t>(c + CSTATE, CS_MOOD));
+        if (noRoom) mc::log("Sejanus %u refusal detail: %s", (unsigned) tag, g_refusal[0] ? g_refusal : "(none recorded)");
     }
 
     // His fight is over: he leaves the fight group, or the enemy he was fighting is dead / unconscious / gone.
@@ -447,6 +601,8 @@ namespace {
             g_lastTry.erase(tag);
             g_skipScan.erase(tag);
             g_window[tag] = now + 1 + FIGHT_WINDOW_SECONDS * ticksPerSecond();
+            g_winLines.erase(tag);
+            g_winLast.erase(tag);
             mc::log("Sejanus %u: fight over (%s), looks for bodies now and every %u s for %u s (tick %u)", (unsigned) tag, ended,
                     (unsigned) TRY_FIGHT_SECONDS, (unsigned) FIGHT_WINDOW_SECONDS, (unsigned) now);
         }
@@ -499,6 +655,7 @@ namespace {
         if (why == W_NONE && enemyNear(c)) { why = W_ENEMY; enemy = true; }
         if (why != W_NONE) {
             if (enemy) g_lastTry[tag] = now + 1;   // enemyNear walks every creature: once per interval, not per tick
+            if (windowOn) windowLook(c, now, from, whyText(why), false);
             logSkip(c, now, from, whyText(why), false, 0, 0);
             return;
         }
@@ -506,6 +663,14 @@ namespace {
         g_seenCreatures = g_seenBodies = 0;
         bool creature = tryCreature(c);
         bool started = creature || tryBody(c);
+        if (windowOn) {
+            char out[560];
+            if (started) snprintf(out, sizeof out, "started a body job");
+            else if (g_seenCreatures + g_seenBodies == 0) snprintf(out, sizeof out, "tried: nothing in range that the game could take (no candidate passed his own filters)");
+            else snprintf(out, sizeof out, "tried: the game refused %d unconscious creature(s) / %d dead body(ies): %s", g_seenCreatures, g_seenBodies,
+                          g_refusal[0] ? g_refusal : "(none recorded)");
+            windowLook(c, now, from, out, true);
+        }
         if (started) {
             g_active[tag] = now + 1;
             g_traceLines[tag] = 0;
@@ -524,7 +689,7 @@ namespace {
 
     void resetState() {
         g_active.clear(); g_lastTry.clear(); g_traceLines.clear(); g_window.clear(); g_fightTarget.clear(); g_inFight.clear();
-        g_skipScan.clear(); g_skipLog.clear(); g_lastTick = 0;
+        g_skipScan.clear(); g_skipLog.clear(); g_winLines.clear(); g_winLast.clear(); g_lastTick = 0;
     }
 
     // replaces `call 0x511180` (CWorld::fun_511180, ret, no stack args) in CGameComponent::mainGuiLoop, which runs
@@ -676,6 +841,9 @@ void patch::sejanus_drag::init() {
     ok &= prologue(0x00517490, {0x8B, 0x41, 0x04, 0x8B, 0x40, 0x04, 0xC3, 0x90}, "CWorld::game tick");
     ok &= prologue(0x004BF3D0, {0x8B, 0x44, 0x24, 0x04, 0x66, 0x3B, 0x41, 0x04}, "CPlayer::isAlly");
     ok &= prologue(0x00488840, {0x51, 0x8A, 0x91, 0x03, 0x04, 0x00, 0x00, 0x8B}, "CCreature::fun_488840 (low health)");
+    ok &= prologue(0x00508200, {0x53, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x4C, 0x24}, "MyTaskStack::fun_508200 (find task)");
+    ok &= prologue(0x00471630, {0x53, 0x55, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x14}, "CState::fun_471630 (path test)");
+    ok &= prologue(0x004C5FD0, {0x33, 0xD2, 0x33, 0xC0, 0x66, 0x8B, 0x51, 0x36}, "CPlayer::fun_4C5FD0 (room count)");
     if (!ok) { mc::log("sejanus drag: NOT patched at all"); return; }
 
     // the tick slot holds the game's 0x00488930, or molynx_abilities' hook (outside the game image)
@@ -739,6 +907,6 @@ void patch::sejanus_drag::init() {
         }
     }
     mc::log("sejanus drag: tick hook 1/1, world-load hooks %d/2, drag animation slot hook %d/1, dispatcher worker hook %d/1, "
-            "state trace hook %d/1 patched (chained after %s), 13 game functions byte-checked", loads, anim, disp, trace,
+            "state trace hook %d/1 patched (chained after %s), 16 game functions byte-checked", loads, anim, disp, trace,
             game ? "the game's tick" : "molynx_abilities");
 }
