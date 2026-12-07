@@ -17,10 +17,14 @@
 //   No room, or room full: the game's own functions fail and he leaves the body (as Imps do).
 //
 // What this patch adds, on Sejanus only (a wrapper around the creature tick, vtable +0x14):
-//   1. When he is free (idle / doing nothing / wandering), not possessed, not held, not fighting and no
-//      enemy is within 6 tiles, about every 2 s it looks for a body within 8 tiles and asks the game's
-//      Imp code to take it (unconscious creature: fun_46D810 on its tile; dead body: sub_468520(12), with
-//      bodies farther than 8 tiles hidden from that scan for the duration of the call).
+//   1. When he is free or in an interruptible state (idle / doing nothing / wandering, or a room job: Library,
+//      Workshop, Guard room, Temple, Training room, Casino, or walking to one; state ids in roomJobName), not
+//      possessed, not held, not fighting, not hungry / sleepy / hurt and no awake enemy within 6 tiles, about
+//      every 2 s it looks for a body within 8 tiles and asks the game's Imp code to take it (unconscious
+//      creature: fun_46D810 on its tile; dead body: sub_468520(12), with bodies farther than 8 tiles hidden from
+//      that scan for the duration of the call). Right after a fight (he leaves the fight group, or his target
+//      dies / falls) the timer is cleared and he looks every 1 s for 10 s. The start line says which state he was
+//      taken from; a rate-limited line (10 s) says why a visible body was skipped.
 //   2. Fighting always wins: if he is dragging or carrying and his state group is the fight group (0x16),
 //      or he is possessed or held, or any state outside the Imp carry states takes over, the patch drops
 //      the body (sub_48B500 / sub_48B3A0, as the game does when an Imp is hit), frees his task slot and
@@ -68,6 +72,9 @@ namespace {
     constexpr int32_t TILE = 4096;
     constexpr int32_t SEARCH_RANGE = 8 * TILE, ENEMY_RANGE = 6 * TILE;
     constexpr uint32_t TRY_SECONDS = 2, GRACE_SECONDS = 3;
+    constexpr uint32_t TRY_FIGHT_SECONDS = 1, FIGHT_WINDOW_SECONDS = 10;   // after a fight: look every 1 s for 10 s
+    constexpr uint32_t SKIP_SCAN_SECONDS = 1, SKIP_LOG_SECONDS = 10;       // "why not" diagnostics
+    constexpr bool ALLOW_PATROL = false;   // patrol states 173..175 are shared with scripted patrols: off (NOTES section 4)
 
     enum : uint32_t {
         TAG = 0x04, NEXT_OWNED = 0x10 /*u16, player's body list*/, THING_TYPE = 0x12, POS = 0x1A, OWNER = 0x28,
@@ -78,14 +85,14 @@ namespace {
         PLAYER_BODY_FIRST = 0x12 /*neutral CPlayer: first dead body tag*/, PLAYER_TASKS = 0x1105,
         // CState fields (CState = creature + CSTATE)
         CS_STATE = 0x10 /*current state id*/, CS_MOOD = 0x3C /*MyAnger state: 0 content, 1 unhappy, 2 angry*/,
-        CS_HUNGER_NEED = 0x4C, CS_SLEEP_NEEDED = 0x58, CS_PREV_STATE = 0x40,
+        CS_HUNGER_NEED = 0x4C, CS_SLEEP_NEEDED = 0x58, CS_PREV_STATE = 0x40, DIFFICULTY_BYTE = 0x403 /*creature u8*/,
         CS_TASK_ID = 0x8A /*u16*/, CS_UTILITY_STATE = 0xDF,
         CS_ROOM_CACHE_LAIR = 0x105, CS_ROOM_CACHE_PRISON = 0x10F /*u32 flags, zeroed by CState::fun_476FC0 every tick*/,
-        RECORD = 0x370 /*creature record pointer*/, REC_FLAGS = 0x686 /*bit 0: idle_1 sends him to state 10*/,
+        RECORD = 0x370 /*creature record pointer*/, REC_HUNGER_FILL = 0x66D /*u8*/, REC_FLAGS = 0x686 /*bit 0: idle_1 sends him to state 10*/,
     };
     constexpr uint32_t F1_IN_HAND = 0x1, F1_POSSESSED = 0x80, F1_LEAVING = 0x4000, F1_UNCONSCIOUS = 0x200000,
                        F2_KNOCKED_OUT = 0x400;
-    constexpr int GROUP_FIGHTING = 0x16, GROUP_IMPRISONED = 0xE;
+    constexpr int GROUP_FIGHTING = 0x16, GROUP_IMPRISONED = 0xE, GROUP_TORTURE = 0xF;
     constexpr uint32_t ST_BODY_FIRST = 0x28, ST_BODY_LAST = 0x31;   // Imp task states 40..49
     constexpr int KIND_BODY = 12;                                    // sub_468520 kind: dead body
     constexpr int MAX_TRACE_LINES = 10;                              // state-change lines logged per job
@@ -99,6 +106,7 @@ namespace {
     typedef int (__thiscall *drop_fn)(void *c);                                         // 0x0048B500 / 0x0048B3A0
     typedef void (__thiscall *task_free_fn)(void *tasks, uint32_t id);                  // 0x00508040
     typedef uint16_t (__thiscall *claimant_fn)(void *tasks, uint32_t id, uint32_t a, uint32_t b);   // 0x00508110, ret 0xC
+    typedef int (__thiscall *low_health_fn)(void *c);                                   // 0x00488840
     typedef void (__thiscall *flag_fn)(void *c, int on);                                // 0x0048DF10 / 0x0048DFA0
     typedef void *(__thiscall *tile_at_fn)(void *world, int32_t *pos);                  // CWorld vtable +0x1D4
     typedef int (__thiscall *thing_bool_fn)(void *thing);                               // thing vtable +0x74
@@ -171,14 +179,45 @@ namespace {
         if (st >= 6 && st <= 9) st = at<uint32_t>(c + CSTATE, CS_UTILITY_STATE);
         return st;
     }
+    // ---- Which states he may be taken out of (state ids from g_stateEntries, rebuilt from 0x47BBE0; NOTES section 4) ----
     bool isFreeState(uint32_t st) {   // idle_1, doingNothing_2..5, wandering_86/87, idle_90 (as the Goblin patch)
         return st == 1 || st == 2 || st == 3 || st == 4 || st == 5 || st == 86 || st == 87 || st == 90;
+    }
+    // ordinary room jobs the game itself lets hunger interrupt (groups 4, 5, 11, 12, 13, 17 allowed by group 8, 0x800A3C3B)
+    const char *roomJobName(uint32_t st) {
+        if (st >= 53 && st <= 59) return "Library (research)";
+        if (st >= 63 && st <= 67) return "Workshop (manufacture)";
+        if ((st >= 97 && st <= 100) || (st >= 274 && st <= 277)) return "Guard room";
+        if (st >= 101 && st <= 105) return "Temple (praying)";
+        if (st >= 108 && st <= 112) return "Training room";
+        if (st >= 145 && st <= 151) return "Casino";
+        if (ALLOW_PATROL && st >= 173 && st <= 175) return "Patrol";
+        return nullptr;
+    }
+    struct StateSnap { uint32_t st, target; int group; bool ok; const char *what; };
+    // Walking (6..9) counts only when the target state is a room job; a walk to idle, to an action point, to pay (187),
+    // to eat/sleep or anything else stays untouched (scripted orders and needs are never interrupted).
+    StateSnap snapState(uint8_t *c) {
+        StateSnap s{};
+        s.st = at<uint32_t>(c, STATE_ID);
+        s.target = at<uint32_t>(c + CSTATE, CS_UTILITY_STATE);
+        s.group = stateGroup(c);
+        bool walking = s.st >= 6 && s.st <= 9;
+        if (!walking && isFreeState(s.st)) { s.ok = true; s.what = "idle / doing nothing / wandering"; }
+        else if (const char *r = roomJobName(walking ? s.target : s.st)) { s.ok = true; s.what = r; }
+        else s.what = walking ? "walking somewhere that is not a room job" : "a state that is never interrupted";
+        return s;
     }
     bool inCarryState(uint32_t st) { return st >= ST_BODY_FIRST && st <= ST_BODY_LAST; }
 
     std::unordered_map<uint16_t, uint32_t> g_active;   // by tag: game tick + 1 when the patch started a job
     std::unordered_map<uint16_t, uint32_t> g_lastTry;  // by tag: game tick + 1
     std::unordered_map<uint16_t, int> g_traceLines;    // by tag: state-change lines logged for the running job
+    std::unordered_map<uint16_t, uint32_t> g_window;   // by tag: game tick + 1 until which he looks every 1 s (after a fight)
+    std::unordered_map<uint16_t, uint16_t> g_fightTarget;   // by tag: the enemy he is fighting (while in the fight group)
+    std::unordered_map<uint16_t, uint32_t> g_inFight;  // by tag: present while he was in the fight group last tick
+    std::unordered_map<uint16_t, uint32_t> g_skipScan, g_skipLog;   // by tag: game tick + 1 of the last scan / log line
+    int g_seenCreatures = 0, g_seenBodies = 0;         // candidates the last look found (for the "no room" line)
     uint32_t g_lastTick = 0;
     tick_fn g_prevTick = nullptr;
 
@@ -224,18 +263,38 @@ namespace {
         return isNear;
     }
 
-    // 1) an unconscious creature on a tile within 8 tiles: the Imp's fun_46D810 does the rest
-    //    Up to 4 candidates are tried (one that cannot be taken, e.g. no Prison, must not hide the others).
-    bool tryCreature(uint8_t *c) {
-        uint8_t *found[4];
+    // unconscious creatures on a tile within 8 tiles that the Imp code could take (up to `max`)
+    int collectCreatures(uint8_t *c, uint8_t **found, int max) {
         int n = 0;
         forEachCreature([&](uint8_t *o) {
-            if (n >= 4 || o == c) return;
+            if (n >= max || o == c) return;
             if (!(at<uint32_t>(o, FLAGS1) & F1_UNCONSCIOUS) || at<int32_t>(o, HEALTH) <= 0) return;
             if (at<uint16_t>(o, BEING_DRAGGED_MARK)) return;
             if (!within(c, o, SEARCH_RANGE) || beingDragged(o) || !tileIsOurs(c, o)) return;
             found[n++] = o;
         });
+        return n;
+    }
+    // dead bodies within 8 tiles on his land, not dragged and not claimed (what sub_46D3C0 would accept)
+    int countBodies(uint8_t *c) {
+        uint8_t *neutral = thingByTag(neutralPlayer());
+        int n = 0;
+        uint8_t *b = neutral ? thingByTag(at<uint16_t>(neutral, PLAYER_BODY_FIRST)) : nullptr;
+        for (int guard = 0; b && guard < 4096; ++guard) {
+            uint8_t *next = thingByTag(at<uint16_t>(b, NEXT_OWNED));
+            if (at<uint32_t>(b, THING_TYPE) == 6 && at<uint16_t>(b, BODY_CLAIM) == 0 && within(c, b, SEARCH_RANGE) &&
+                tileIsOurs(c, b) && !beingDragged(b)) ++n;
+            b = next;
+        }
+        return n;
+    }
+
+    // 1) an unconscious creature on a tile within 8 tiles: the Imp's fun_46D810 does the rest
+    //    Up to 4 candidates are tried (one that cannot be taken, e.g. no Prison, must not hide the others).
+    bool tryCreature(uint8_t *c) {
+        uint8_t *found[4];
+        int n = collectCreatures(c, found, 4);
+        g_seenCreatures = n;
         for (int i = 0; i < n; ++i) {
             void *tile = tileAt((int32_t *) (found[i] + POS));
             int tx = at<int32_t>(found[i], POS) >> 12, ty = at<int32_t>(found[i], POS + 4) >> 12;
@@ -265,6 +324,7 @@ namespace {
             }
             b = next;
         }
+        g_seenBodies = isNear;
         if (!isNear) return false;
         for (auto &h : hidden) at<uint16_t>(h.b, BODY_CLAIM) = 0xFFFF;
         int r = ((kind_fn) 0x00468520)(c + CSTATE, KIND_BODY, 0x7fffffff);
@@ -272,19 +332,124 @@ namespace {
         return r != 0;
     }
 
-    bool canLook(uint8_t *c) {
-        if (at<int32_t>(c, HEALTH) <= 0 || !isKeeperOwned(c)) return false;
-        if (at<uint32_t>(c, FLAGS1) & (F1_IN_HAND | F1_POSSESSED | F1_UNCONSCIOUS | F1_LEAVING)) return false;
-        if (at<uint32_t>(c, FLAGS2) & F2_KNOCKED_OUT) return false;
-        if (at<uint16_t>(c, FROZEN) || at<uint16_t>(c, CHICKEN) || at<uint32_t>(c, COUNTDOWN)) return false;
-        if (at<uint16_t>(c, DRAGGING) || at<uint16_t>(c, CARRYING)) return false;
-        int g = stateGroup(c);
-        if (g == GROUP_FIGHTING || g == GROUP_IMPRISONED) return false;
+    // ---- Why he is not looking (also the text of the rate-limited "skipped a body" line) ----
+    enum Why { W_NONE, W_CONDITION, W_CARRYING, W_FIGHTING, W_IMPRISONED, W_FIGHT_TARGET, W_STATE, W_LOW_HEALTH,
+               W_HUNGRY, W_SLEEPY, W_ENEMY };
+    const char *whyText(Why w) {
+        switch (w) {
+            case W_CONDITION: return "dead, possessed, in the hand, unconscious, leaving, frozen or not a keeper's creature";
+            case W_CARRYING: return "already carrying or dragging something";
+            case W_FIGHTING: return "fighting";
+            case W_IMPRISONED: return "imprisoned or tortured";
+            case W_FIGHT_TARGET: return "his fight target is still up";
+            case W_STATE: return "busy with something that is never interrupted";
+            case W_LOW_HEALTH: return "hurt (the game is sending him to heal)";
+            case W_HUNGRY: return "hungry (the game is sending him to eat)";
+            case W_SLEEPY: return "sleepy (the game is sending him to sleep)";
+            case W_ENEMY: return "an awake enemy within 6 tiles";
+            default: return "";
+        }
+    }
+    // The game's own triggers (CState::fun_477C20): hunger when CState +0x4C >= record[+0x66D] scaled by the
+    // per-difficulty table word [g_pObj6F2550 + 0x171 + 2*creature[+0x403]] / 100 (unscaled when that byte is 1);
+    // sleep while CState +0x58 is not 0; low health = CCreature::fun_488840 (health % below the global 0x6F28CE).
+    bool hungerDue(uint8_t *c) {
+        uint8_t *rec = at<uint8_t *>(c, RECORD);
+        if (!rec) return false;
+        int32_t fill = at<uint8_t>(rec, REC_HUNGER_FILL), step = fill;
+        uint8_t level = at<uint8_t>(c, DIFFICULTY_BYTE);
+        if (level != 1) {
+            uint8_t *tbl = *(uint8_t **) 0x006E4154;
+            if (!tbl) return false;
+            step = (int32_t) (at<int16_t>(tbl, 0x171 + 2 * level) * fill) / 100;
+        }
+        return step > 0 && at<uint32_t>(c + CSTATE, CS_HUNGER_NEED) >= (uint32_t) step;
+    }
+    bool sleepDue(uint8_t *c) { return at<uint32_t>(c + CSTATE, CS_SLEEP_NEEDED) != 0; }
+
+    Why whyNot(uint8_t *c, const StateSnap &sn) {
+        if (at<int32_t>(c, HEALTH) <= 0 || !isKeeperOwned(c)) return W_CONDITION;
+        if (at<uint32_t>(c, FLAGS1) & (F1_IN_HAND | F1_POSSESSED | F1_UNCONSCIOUS | F1_LEAVING)) return W_CONDITION;
+        if (at<uint32_t>(c, FLAGS2) & F2_KNOCKED_OUT) return W_CONDITION;
+        if (at<uint16_t>(c, FROZEN) || at<uint16_t>(c, CHICKEN) || at<uint32_t>(c, COUNTDOWN)) return W_CONDITION;
+        if (at<uint16_t>(c, DRAGGING) || at<uint16_t>(c, CARRYING)) return W_CARRYING;
+        if (sn.group == GROUP_FIGHTING) return W_FIGHTING;
+        if (sn.group == GROUP_IMPRISONED || sn.group == GROUP_TORTURE) return W_IMPRISONED;
         if (at<uint16_t>(c, FIGHT_TARGET)) {
             uint8_t *t = creatureByTag(at<uint16_t>(c, FIGHT_TARGET));
-            if (t && at<int32_t>(t, HEALTH) > 0 && isEnemyOf(c, t)) return false;
+            if (t && at<int32_t>(t, HEALTH) > 0 && isEnemyOf(c, t)) return W_FIGHT_TARGET;
         }
-        return isFreeState(effectiveState(c));
+        if (!sn.ok) return W_STATE;
+        if (((low_health_fn) 0x00488840)(c)) return W_LOW_HEALTH;
+        // Hunger / sleep: from a room job the game is about to send him to eat or sleep, so do not steal that moment.
+        // From an idle state a pending need means the game found no food or bed just now, so he may work meanwhile.
+        bool freeNow = isFreeState(sn.st);
+        if (!freeNow && hungerDue(c)) return W_HUNGRY;
+        if (!freeNow && sleepDue(c)) return W_SLEEPY;
+        return W_NONE;
+    }
+
+    void describe(const StateSnap &sn, char *buf, size_t n) {
+        snprintf(buf, n, "state %u, target state %u, group %d: %s", (unsigned) sn.st, (unsigned) sn.target, sn.group, sn.what);
+    }
+
+    // At most one scan per second and one line per 10 s: a body is in range but he did not take it, and why.
+    void logSkip(uint8_t *c, uint32_t now, const StateSnap &sn, const char *why, bool noRoom, int creatures, int bodies) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        auto lg = g_skipLog.find(tag);
+        if (lg != g_skipLog.end() && now + 1 - lg->second < SKIP_LOG_SECONDS * ticksPerSecond()) return;
+        if (!noRoom) {
+            auto sc = g_skipScan.find(tag);
+            if (sc != g_skipScan.end() && now + 1 - sc->second < SKIP_SCAN_SECONDS * ticksPerSecond()) return;
+            g_skipScan[tag] = now + 1;
+            uint8_t *found[4];
+            creatures = collectCreatures(c, found, 4);
+            bodies = countBodies(c);
+        }
+        if (creatures + bodies == 0) return;
+        g_skipLog[tag] = now + 1;
+        char buf[160];
+        describe(sn, buf, sizeof buf);
+        mc::log("Sejanus %u sees %d unconscious creature(s) and %d dead body(ies) within 8 tiles but %s: %s [%s, mood %u]",
+                (unsigned) tag, creatures, bodies, noRoom ? "the game would not take them (no Prison / Lair / Graveyard room, "
+                "room full or no path)" : "skips them", noRoom ? "no job started" : why, buf,
+                (unsigned) at<uint32_t>(c + CSTATE, CS_MOOD));
+    }
+
+    // His fight is over: he leaves the fight group, or the enemy he was fighting is dead / unconscious / gone.
+    // Then the retry timer is cleared (he looks at once) and he looks every 1 s for 10 s.
+    void trackFight(uint8_t *c, uint32_t now) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        bool inFight = stateGroup(c) == GROUP_FIGHTING;
+        const char *ended = nullptr;
+        if (inFight) {
+            g_inFight[tag] = 1;
+            // only a live, conscious target is remembered: a fallen one would be re-stored every tick
+            uint16_t ftag = at<uint16_t>(c, FIGHT_TARGET);
+            uint8_t *ft0 = ftag ? creatureByTag(ftag) : nullptr;
+            if (ft0 && at<int32_t>(ft0, HEALTH) > 0 && !(at<uint32_t>(ft0, FLAGS1) & F1_UNCONSCIOUS)
+                && !(at<uint32_t>(ft0, FLAGS2) & F2_KNOCKED_OUT))
+                g_fightTarget[tag] = ftag;
+        } else if (g_inFight.erase(tag)) {
+            ended = "he left the fight";
+        }
+        auto ft = g_fightTarget.find(tag);
+        if (ft != g_fightTarget.end()) {
+            uint8_t *t = creatureByTag(ft->second);
+            if (!t || at<int32_t>(t, HEALTH) <= 0 || (at<uint32_t>(t, FLAGS1) & F1_UNCONSCIOUS) || (at<uint32_t>(t, FLAGS2) & F2_KNOCKED_OUT)) {
+                if (!ended) ended = "his fight target fell";
+                g_fightTarget.erase(ft);
+            } else if (!inFight) {
+                g_fightTarget.erase(ft);
+            }
+        }
+        if (ended) {
+            g_lastTry.erase(tag);
+            g_skipScan.erase(tag);
+            g_window[tag] = now + 1 + FIGHT_WINDOW_SECONDS * ticksPerSecond();
+            mc::log("Sejanus %u: fight over (%s), looks for bodies now and every %u s for %u s (tick %u)", (unsigned) tag, ended,
+                    (unsigned) TRY_FIGHT_SECONDS, (unsigned) FIGHT_WINDOW_SECONDS, (unsigned) now);
+        }
     }
 
     void sejanusTick(uint8_t *c) {
@@ -302,6 +467,7 @@ namespace {
         // only DRAGGING counts: CARRYING (+0x3C3) is also ordinary carried gold, which must never be dropped
         bool holding = at<uint16_t>(c, DRAGGING) != 0;
         uint32_t flags1 = at<uint32_t>(c, FLAGS1);
+        trackFight(c, now);
 
         // fighting, possession, being picked up: the job ends at once
         if ((active || holding) && ((flags1 & (F1_POSSESSED | F1_IN_HAND | F1_LEAVING)) || stateGroup(c) == GROUP_FIGHTING
@@ -321,25 +487,45 @@ namespace {
             return;
         }
         if (holding) { abortJob(c, "dragging a body without a job"); return; }
+        auto win = g_window.find(tag);
+        bool windowOn = win != g_window.end() && now + 1 < win->second;
+        if (win != g_window.end() && !windowOn) g_window.erase(win);
+        uint32_t interval = (windowOn ? TRY_FIGHT_SECONDS : TRY_SECONDS) * ticksPerSecond();
         auto it = g_lastTry.find(tag);
-        if (it != g_lastTry.end() && now + 1 - it->second < TRY_SECONDS * ticksPerSecond()) return;
-        if (!canLook(c) || enemyNear(c)) return;
+        if (it != g_lastTry.end() && now + 1 - it->second < interval) return;
+        StateSnap from = snapState(c);   // the state he would be taken out of
+        Why why = whyNot(c, from);
+        bool enemy = false;
+        if (why == W_NONE && enemyNear(c)) { why = W_ENEMY; enemy = true; }
+        if (why != W_NONE) {
+            if (enemy) g_lastTry[tag] = now + 1;   // enemyNear walks every creature: once per interval, not per tick
+            logSkip(c, now, from, whyText(why), false, 0, 0);
+            return;
+        }
         g_lastTry[tag] = now + 1;
+        g_seenCreatures = g_seenBodies = 0;
         bool creature = tryCreature(c);
         bool started = creature || tryBody(c);
         if (started) {
             g_active[tag] = now + 1;
             g_traceLines[tag] = 0;
             uint8_t *cs = c + CSTATE;
-            mc::log("Sejanus %u starts dragging a body (tick %u): %s, now in state %u (target state %u), mood %u, "
+            char buf[160];
+            describe(from, buf, sizeof buf);
+            mc::log("Sejanus %u starts dragging a body (tick %u): %s, taken from [%s]%s; now in state %u (target state %u), mood %u, "
                     "hunger need %u, sleep need %u", (unsigned) tag, (unsigned) now, creature ? "unconscious creature" : "dead body",
-                    (unsigned) at<uint32_t>(c, STATE_ID), (unsigned) at<uint32_t>(cs, CS_UTILITY_STATE),
-                    (unsigned) at<uint32_t>(cs, CS_MOOD), (unsigned) at<uint32_t>(cs, CS_HUNGER_NEED),
-                    (unsigned) at<uint32_t>(cs, CS_SLEEP_NEEDED));
+                    buf, windowOn ? " (after a fight)" : "", (unsigned) at<uint32_t>(c, STATE_ID),
+                    (unsigned) at<uint32_t>(cs, CS_UTILITY_STATE), (unsigned) at<uint32_t>(cs, CS_MOOD),
+                    (unsigned) at<uint32_t>(cs, CS_HUNGER_NEED), (unsigned) at<uint32_t>(cs, CS_SLEEP_NEEDED));
+        } else if (g_seenCreatures + g_seenBodies > 0) {
+            logSkip(c, now, from, "", true, g_seenCreatures, g_seenBodies);
         }
     }
 
-    void resetState() { g_active.clear(); g_lastTry.clear(); g_traceLines.clear(); g_lastTick = 0; }
+    void resetState() {
+        g_active.clear(); g_lastTry.clear(); g_traceLines.clear(); g_window.clear(); g_fightTarget.clear(); g_inFight.clear();
+        g_skipScan.clear(); g_skipLog.clear(); g_lastTick = 0;
+    }
 
     // replaces `call 0x511180` (CWorld::fun_511180, ret, no stack args) in CGameComponent::mainGuiLoop, which runs
     // right before BOTH CWorld::loadLevel (0x52564B) and CWorld::_loadSaveFile (0x5255C8)
@@ -489,6 +675,7 @@ void patch::sejanus_drag::init() {
     ok &= prologue(0x00478050, {0x8B, 0x41, 0x10, 0x33, 0xD2, 0x8D, 0x04, 0x80}, "CState::state group");
     ok &= prologue(0x00517490, {0x8B, 0x41, 0x04, 0x8B, 0x40, 0x04, 0xC3, 0x90}, "CWorld::game tick");
     ok &= prologue(0x004BF3D0, {0x8B, 0x44, 0x24, 0x04, 0x66, 0x3B, 0x41, 0x04}, "CPlayer::isAlly");
+    ok &= prologue(0x00488840, {0x51, 0x8A, 0x91, 0x03, 0x04, 0x00, 0x00, 0x8B}, "CCreature::fun_488840 (low health)");
     if (!ok) { mc::log("sejanus drag: NOT patched at all"); return; }
 
     // the tick slot holds the game's 0x00488930, or molynx_abilities' hook (outside the game image)
@@ -552,6 +739,6 @@ void patch::sejanus_drag::init() {
         }
     }
     mc::log("sejanus drag: tick hook 1/1, world-load hooks %d/2, drag animation slot hook %d/1, dispatcher worker hook %d/1, "
-            "state trace hook %d/1 patched (chained after %s), 12 game functions byte-checked", loads, anim, disp, trace,
+            "state trace hook %d/1 patched (chained after %s), 13 game functions byte-checked", loads, anim, disp, trace,
             game ? "the game's tick" : "molynx_abilities");
 }
