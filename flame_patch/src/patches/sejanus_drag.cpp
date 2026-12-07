@@ -28,6 +28,12 @@
 //   3. The Imp's carry states end in state 10 (the Imp's idle, which looks for digging and claiming jobs).
 //      Sejanus is moved to the normal idle (state 1) the moment he lands in 10, 11 or 12, so he never digs,
 //      claims or reinforces.
+//   4. While his body job runs, the per-tick state dispatcher (CState::fun_476FC0) treats him as a worker.
+//      The game skips its keeper AI (needs: eat / sleep / pay, low health, mood job re-pick: fun_477C20,
+//      fun_4782C0, fun_4784C0) for creatures whose record flag +0x686 bit 0 is set (Imp, Dwarf...), and runs
+//      it for every other creature, which could replace the job state at any tick. See NOTES.md section 4.
+//   5. Tracing (first test failed): every CState::setCurrentState call on a creature with a running body job is
+//      logged (old state, new state, caller address), at most 10 lines per job.
 //   Two creatures never share a body: the game's own claim (MyTaskStack task + the claimant check in
 //   fun_46D810 / sub_46D3C0, where the closer creature takes over) does that.
 //
@@ -39,11 +45,16 @@
 //   0x00508040 task free, 0x00508110 task claimant, 0x00476D30 setCurrentState, 0x00478050 state group,
 //   0x00517490 game tick, 0x004BF3D0 isAlly, 0x0048DF10 / 0x0048DFA0 setWillFight / setWillBeAttacked.
 //   0x005255C8, 0x0052564B  call 0x00511180 (before _loadSaveFile / loadLevel) -> onWorldLoad (clears job maps)
+//   0x00476FE3  83 E3 01 3B C5 (and ebx,1 / cmp eax,ebp in CState::fun_476FC0) -> jmp dispatcherCave: the worker bit
+//               is also set while Sejanus has a running body job (helper dispatcherAsWorker)
+//   0x00476D30  83 EC 10 53 55 (start of CState::setCurrentState) -> jmp stateTraceCave: logs the call, then runs
+//               the five original bytes and continues at 0x00476D35
 //   0x0048C234  B3 13 6A 13 88 5C 24 14 (drag anim slot 0x13) -> jmp dragAnimCave: type 52 uses slot 0x12
 //
 
 #include <Windows.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +77,8 @@ namespace {
         BODY_CLAIM = 0x132 /*CDeadBody u16, sub_46D3C0 skips bodies where it is not 0*/,
         PLAYER_BODY_FIRST = 0x12 /*neutral CPlayer: first dead body tag*/, PLAYER_TASKS = 0x1105,
         // CState fields (CState = creature + CSTATE)
+        CS_STATE = 0x10 /*current state id*/, CS_MOOD = 0x3C /*MyAnger state: 0 content, 1 unhappy, 2 angry*/,
+        CS_HUNGER_NEED = 0x4C, CS_SLEEP_NEEDED = 0x58, CS_PREV_STATE = 0x40,
         CS_TASK_ID = 0x8A /*u16*/, CS_UTILITY_STATE = 0xDF,
         CS_ROOM_CACHE_LAIR = 0x105, CS_ROOM_CACHE_PRISON = 0x10F /*u32 flags, zeroed by CState::fun_476FC0 every tick*/,
         RECORD = 0x370 /*creature record pointer*/, REC_FLAGS = 0x686 /*bit 0: idle_1 sends him to state 10*/,
@@ -75,6 +88,7 @@ namespace {
     constexpr int GROUP_FIGHTING = 0x16, GROUP_IMPRISONED = 0xE;
     constexpr uint32_t ST_BODY_FIRST = 0x28, ST_BODY_LAST = 0x31;   // Imp task states 40..49
     constexpr int KIND_BODY = 12;                                    // sub_468520 kind: dead body
+    constexpr int MAX_TRACE_LINES = 10;                              // state-change lines logged per job
 
     typedef int (__thiscall *tick_fn)(void *c);
     typedef uint32_t (__thiscall *game_tick_fn)(void *world);
@@ -164,6 +178,7 @@ namespace {
 
     std::unordered_map<uint16_t, uint32_t> g_active;   // by tag: game tick + 1 when the patch started a job
     std::unordered_map<uint16_t, uint32_t> g_lastTry;  // by tag: game tick + 1
+    std::unordered_map<uint16_t, int> g_traceLines;    // by tag: state-change lines logged for the running job
     uint32_t g_lastTick = 0;
     tick_fn g_prevTick = nullptr;
 
@@ -183,8 +198,16 @@ namespace {
         at<uint16_t>(cs, CS_TASK_ID) = 0;
         ((flag_fn) 0x0048DF10)(c, 1);   // setWillFight(1)
         ((flag_fn) 0x0048DFA0)(c, 1);   // setWillBeAttacked(1)
-        g_active.erase(at<uint16_t>(c, TAG));
-        mc::log("Sejanus %u gives up his body job: %s", (unsigned) at<uint16_t>(c, TAG), why);
+        uint16_t tag = at<uint16_t>(c, TAG);
+        auto job = g_active.find(tag);
+        uint32_t since = job != g_active.end() ? gameTick() + 1 - job->second : 0;
+        g_active.erase(tag);
+        g_traceLines.erase(tag);
+        // the state that replaced the job is the evidence: ids, not just words
+        mc::log("Sejanus %u gives up his body job: %s [state %u, target state %u, group %d, mood %u, hunger need %u, "
+                "sleep need %u, %u ticks after the start]", (unsigned) tag, why, (unsigned) at<uint32_t>(c, STATE_ID),
+                (unsigned) at<uint32_t>(cs, CS_UTILITY_STATE), stateGroup(c), (unsigned) at<uint32_t>(cs, CS_MOOD),
+                (unsigned) at<uint32_t>(cs, CS_HUNGER_NEED), (unsigned) at<uint32_t>(cs, CS_SLEEP_NEEDED), (unsigned) since);
     }
 
     bool tileIsOurs(uint8_t *c, uint8_t *thing) {   // the Imp code only works on the keeper's own land
@@ -288,7 +311,7 @@ namespace {
         }
         // the Imp's carry states end in state 10 (the Imp's idle, with digging and claiming): never for him
         if (st == 10 || st == 11 || st == 12) {
-            if (active || holding) abortJob(c, "carry finished");
+            if (active || holding) abortJob(c, "carry ended (state 10/11/12)");
             ((set_state_fn) 0x00476D30)(c + CSTATE, 1, 0);
             return;
         }
@@ -302,14 +325,21 @@ namespace {
         if (it != g_lastTry.end() && now + 1 - it->second < TRY_SECONDS * ticksPerSecond()) return;
         if (!canLook(c) || enemyNear(c)) return;
         g_lastTry[tag] = now + 1;
-        bool started = tryCreature(c) || tryBody(c);
+        bool creature = tryCreature(c);
+        bool started = creature || tryBody(c);
         if (started) {
             g_active[tag] = now + 1;
-            mc::log("Sejanus %u starts dragging a body (tick %u)", (unsigned) tag, (unsigned) now);
+            g_traceLines[tag] = 0;
+            uint8_t *cs = c + CSTATE;
+            mc::log("Sejanus %u starts dragging a body (tick %u): %s, now in state %u (target state %u), mood %u, "
+                    "hunger need %u, sleep need %u", (unsigned) tag, (unsigned) now, creature ? "unconscious creature" : "dead body",
+                    (unsigned) at<uint32_t>(c, STATE_ID), (unsigned) at<uint32_t>(cs, CS_UTILITY_STATE),
+                    (unsigned) at<uint32_t>(cs, CS_MOOD), (unsigned) at<uint32_t>(cs, CS_HUNGER_NEED),
+                    (unsigned) at<uint32_t>(cs, CS_SLEEP_NEEDED));
         }
     }
 
-    void resetState() { g_active.clear(); g_lastTry.clear(); g_lastTick = 0; }
+    void resetState() { g_active.clear(); g_lastTry.clear(); g_traceLines.clear(); g_lastTick = 0; }
 
     // replaces `call 0x511180` (CWorld::fun_511180, ret, no stack args) in CGameComponent::mainGuiLoop, which runs
     // right before BOTH CWorld::loadLevel (0x52564B) and CWorld::_loadSaveFile (0x5255C8)
@@ -333,6 +363,85 @@ namespace {
             push eax
             mov [esp + 0x14], bl
             push 0x0048C23C
+            ret
+        }
+    }
+
+    // ---- While his body job runs, the state dispatcher treats him as a worker ----
+    // CState::fun_476FC0 (once per creature tick) starts with   ebx = record[+0x686] & 1   (0x476FE3: 83 E3 01 | 3B C5,
+    // "and ebx,1 / cmp eax,ebp"). A creature with that bit (Imp, Dwarf, ...) skips the keeper AI in that function
+    // (needs eat / sleep / pay in fun_477C20, mood job re-pick in fun_4782C0 / fun_4784C0, low health sleep); every other
+    // creature runs it every tick, and it may replace any state of the job group (group 3 can be left for groups
+    // 4,5,6,8..13: allowed-from masks in g_stateGroups). Sejanus has the bit clear (flags 0xA2098C96), the Imp has it
+    // set (0xB000089F). The cave ORs 1 into ebx while his body job runs; nothing else reads ebx there but the
+    // worker test at 0x477132 and the Imp-time statistics. esi = CState, eax = CState+0x44 and ebp = 0 are kept.
+    uint32_t __fastcall dispatcherAsWorker(void *cs) {
+        if (!cs || g_active.empty()) return 0;
+        uint8_t *c = at<uint8_t *>((uint8_t *) cs, 8);
+        if (!c || c[TYPE] != T_SEJANUS || !g_active.count(at<uint16_t>(c, TAG))) return 0;
+        if (at<uint32_t>(c, FLAGS1) & (F1_POSSESSED | F1_IN_HAND | F1_LEAVING)) return 0;
+        return stateGroup(c) == GROUP_FIGHTING ? 0 : 1;
+    }
+
+    // ---- Trace: who changes his state while the job runs ----
+    // Start of CState::setCurrentState (0x476D30: 83 EC 10 53 55 | 56 8B F1 ...). ecx = CState, [esp] = caller,
+    // [esp+4] = new state id. Logs for a Sejanus with a running job, at most MAX_TRACE_LINES per job.
+    void __fastcall onSetState(void *cs, uint32_t caller, uint32_t newId) {
+        if (!cs || g_active.empty()) return;
+        uint8_t *c = at<uint8_t *>((uint8_t *) cs, 8);
+        if (!c || c[TYPE] != T_SEJANUS) return;
+        uint16_t tag = at<uint16_t>(c, TAG);
+        auto job = g_active.find(tag);
+        if (job == g_active.end()) return;
+        int &n = g_traceLines[tag];
+        if (n >= MAX_TRACE_LINES) return;
+        ++n;
+        bool ours = caller < 0x00400000 || caller >= 0x00800000;
+        mc::log("Sejanus %u job +%u ticks: state %u (target %u) -> %u requested by %s%08X%s", (unsigned) tag,
+                (unsigned) (gameTick() + 1 - job->second), (unsigned) at<uint32_t>((uint8_t *) cs, CS_STATE),
+                (unsigned) at<uint32_t>((uint8_t *) cs, CS_UTILITY_STATE), (unsigned) newId, ours ? "the patch, " : "game code at ",
+                (unsigned) caller, n == MAX_TRACE_LINES ? " (last line for this job)" : "");
+    }
+
+    void *g_dispatcherHelper = (void *) &dispatcherAsWorker;
+    void *g_traceHelper = (void *) &onSetState;
+
+    __declspec(naked) void dispatcherCave() {      // at 0x00476FE3, continues at 0x00476FE8
+        __asm {
+            and ebx, 1
+            push eax
+            push ecx
+            push edx
+            mov ecx, esi
+            call dword ptr [g_dispatcherHelper]
+            or ebx, eax
+            pop edx
+            pop ecx
+            pop eax
+            cmp eax, ebp
+            push 0x00476FE8
+            ret
+        }
+    }
+
+    __declspec(naked) void stateTraceCave() {      // at 0x00476D30, continues at 0x00476D35
+        __asm {
+            pushfd
+            push eax
+            push ecx
+            push edx
+            mov edx, [esp + 16]       // caller (entry [esp] + the 16 bytes pushed above)
+            mov eax, [esp + 20]       // new state id (first stack argument)
+            push eax
+            call dword ptr [g_traceHelper]   // __fastcall(cs, caller, id): pops its stack argument
+            pop edx
+            pop ecx
+            pop eax
+            popfd
+            sub esp, 0x10             // the five bytes the jmp replaced: 83 EC 10 | 53 | 55
+            push ebx
+            push ebp
+            push 0x00476D35
             ret
         }
     }
@@ -416,6 +525,33 @@ void patch::sejanus_drag::init() {
             if (writeBytes(0x0048C234, jmp, 8)) anim = 1;
         }
     }
-    mc::log("sejanus drag: tick hook 1/1, world-load hooks %d/2, drag animation slot hook %d/1 patched (chained after %s), "
-            "12 game functions byte-checked", loads, anim, game ? "the game's tick" : "molynx_abilities");
+    // dispatcher: Sejanus counts as a worker while his body job runs (5 bytes: and ebx,1 / cmp eax,ebp)
+    int disp = 0;
+    {
+        const uint8_t expect[9] = {0x83, 0xE3, 0x01, 0x3B, 0xC5, 0x89, 0x5C, 0x24, 0x10};
+        if (memcmp((void *) 0x00476FE3, expect, 9) != 0) {
+            mc::log("NOT patched (sejanus drag): dispatcher bytes at 00476FE3 differ; the game's keeper AI may interrupt his job");
+        } else {
+            uint8_t jmp[5] = {0xE9};
+            uint32_t rel = (uint32_t) ((uintptr_t) dispatcherCave - (0x00476FE3 + 5));
+            memcpy(jmp + 1, &rel, 4);
+            if (writeBytes(0x00476FE3, jmp, 5)) disp = 1;
+        }
+    }
+    // trace: every setCurrentState on a Sejanus with a running job is logged
+    int trace = 0;
+    {
+        const uint8_t expect[8] = {0x83, 0xEC, 0x10, 0x53, 0x55, 0x56, 0x8B, 0xF1};
+        if (memcmp((void *) 0x00476D30, expect, 8) != 0) {
+            mc::log("NOT patched (sejanus drag): setCurrentState bytes at 00476D30 differ; no state trace");
+        } else {
+            uint8_t jmp[5] = {0xE9};
+            uint32_t rel = (uint32_t) ((uintptr_t) stateTraceCave - (0x00476D30 + 5));
+            memcpy(jmp + 1, &rel, 4);
+            if (writeBytes(0x00476D30, jmp, 5)) trace = 1;
+        }
+    }
+    mc::log("sejanus drag: tick hook 1/1, world-load hooks %d/2, drag animation slot hook %d/1, dispatcher worker hook %d/1, "
+            "state trace hook %d/1 patched (chained after %s), 12 game functions byte-checked", loads, anim, disp, trace,
+            game ? "the game's tick" : "molynx_abilities");
 }
