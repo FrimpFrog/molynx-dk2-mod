@@ -291,7 +291,7 @@ namespace {
     }
 
     // -------------------------------------------------------------------------------- hooks
-    int __thiscall creatureValidator(void *player, uint32_t spell, uint32_t target, uint32_t flags) {
+    int __fastcall creatureValidator(void *player, void * /*edx*/, uint32_t spell, uint32_t target, uint32_t flags) {
         uint32_t id = spell & 0xFF;
         if (id == SP_BRIBE || id == SP_TURNCOAT) {
             if (otherOnCooldown(player, id == SP_BRIBE ? SP_TURNCOAT : SP_BRIBE)) {
@@ -305,7 +305,7 @@ namespace {
         return ((validate_creature_fn) 0x004BBA40)(player, spell, target, flags);
     }
 
-    int __thiscall landValidator(void *player, uint32_t spell, int32_t *pos, uint32_t flags) {
+    int __fastcall landValidator(void *player, void * /*edx*/, uint32_t spell, int32_t *pos, uint32_t flags) {
         if ((spell & 0xFF) == SP_RESURRECT) {
             if (poolFull()) { logOnce(SP_RESURRECT, 0, "the creature pool is full"); return 0; }
             if (!pos || !findBody(pos)) { logOnce(SP_RESURRECT, 0, "no corpse that can be raised on that tile"); return 0; }
@@ -314,8 +314,8 @@ namespace {
     }
 
     // the validator call inside the cast itself (0x004BBDDE): same check, plus the note of the mana this cast pays
-    int __thiscall castLandValidator(void *player, uint32_t spell, int32_t *pos, uint32_t flags) {
-        int ok = landValidator(player, spell, pos, flags);
+    int __fastcall castLandValidator(void *player, void * /*edx*/, uint32_t spell, int32_t *pos, uint32_t flags) {
+        int ok = landValidator(player, nullptr, spell, pos, flags);
         if (ok && (spell & 0xFF) == SP_RESURRECT && !(flags & 1))
             if (uint8_t *rec = spellRecord(SP_RESURRECT)) notePaid(player, rec);
         return ok;
@@ -325,12 +325,12 @@ namespace {
     // Flame REPLACES this function and its loader rewrites both call sites to Flame's version before init() runs, so the
     // callee is read from the call site at init (whatever Flame set, or the game's own) and called from the hook.
     uintptr_t g_createCreaturesTarget = 0x004B5A10;
-    int __thiscall createCreaturesHook(void *coll, void *worldArg) {
+    int __fastcall createCreaturesHook(void *coll, void * /*edx*/, void *worldArg) {
         resetLevelState();
         return ((int (__thiscall *)(void *, void *)) g_createCreaturesTarget)(coll, worldArg);
     }
 
-    void __thiscall setState(void *player, uint32_t spell, uint32_t state) {
+    void __fastcall setState(void *player, void * /*edx*/, uint32_t spell, uint32_t state) {
         auto orig = (set_state_fn) 0x004BAF40;
         orig(player, spell, state);
         uint32_t id = spell & 0xFF;
@@ -338,7 +338,7 @@ namespace {
         else if (id == SP_HEAL) orig(player, SP_RESURRECT, state);
     }
 
-    int __thiscall shotTurncoat(uint8_t *shot) {
+    int __fastcall shotTurncoat(uint8_t *shot, void * /*edx*/) {
         if (at<uint32_t>(shot, SHOT_DATA2) != BRIBE_MARK) return ((shot_fn) 0x004AE550)(shot);
         uint8_t *c = creatureByTag(at<uint16_t>(shot, SHOT_TARGET));
         uint8_t *payer = thingByTag(at<uint16_t>(shot, SHOT_OWNER));
@@ -385,7 +385,7 @@ namespace {
         mc::log("Resurrect: keeper %u got %d mana back and the spell is ready again", (unsigned) owner, (int) cost);
     }
 
-    int __thiscall shotRaiseDead(uint8_t *shot) {
+    int __fastcall shotRaiseDead(uint8_t *shot, void * /*edx*/) {
         if (at<uint32_t>(shot, SHOT_DATA2) != RESURRECT_MARK) return ((shot_fn) 0x004AE880)(shot);
         if (shotAlreadyDone(shot)) return 0;                        // one process per shot (see g_doneShots)
         int32_t pos[3];
