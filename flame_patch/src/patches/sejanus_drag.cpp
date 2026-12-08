@@ -62,6 +62,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "patches/sejanus_drag.h"
@@ -74,7 +75,10 @@ namespace {
     constexpr int32_t TILE = 4096;
     constexpr int32_t SEARCH_RANGE = 8 * TILE, ENEMY_RANGE = 6 * TILE;
     constexpr uint32_t TRY_SECONDS = 2, GRACE_SECONDS = 3;
-    constexpr uint32_t TRY_FIGHT_SECONDS = 1, FIGHT_WINDOW_SECONDS = 10;   // after a fight: look every 1 s for 10 s
+    constexpr uint32_t TRY_FIGHT_SECONDS = 1, FIGHT_WINDOW_SECONDS = 30;   // after a fight / a Hand drop: look every 1 s, up to 30 s,
+                                                                       // until he is free and has made one real try
+    constexpr uint32_t HAND_SETTLE_SECONDS = 1;                            // free for this long after the Hand's states before the window starts
+    constexpr int HEAL_MIN_PERCENT = 25;                                   // at or above this health % the body job wins over walking to heal
     constexpr uint32_t SKIP_SCAN_SECONDS = 1, SKIP_LOG_SECONDS = 10;       // "why not" diagnostics
     constexpr bool ALLOW_PATROL = false;   // patrol states 173..175 are shared with scripted patrols: off (NOTES section 4)
 
@@ -199,6 +203,30 @@ namespace {
         if (ALLOW_PATROL && st >= 173 && st <= 175) return "Patrol";
         return nullptr;
     }
+    // Hand grab (75), held (78), landing (76), timed recovery (255, then 257 = 0x101, set at 0x4811D2) and the 50-tick
+    // state after a drop on his land (250): NOTES section 4, third test. All are the game's own and are never touched.
+    bool isHandState(uint32_t st) { return st == 75 || st == 76 || st == 78 || st == 250 || st == 255 || st == 257; }
+    // health in percent exactly as CCreature::fun_488840 computes it (max health = record +0x692, scaled by the
+    // difficulty table word [0x6E4154 + 0xE1 + 2 * level] / 100 unless level is 1)
+    int healthPercent(uint8_t *c) {
+        uint8_t *rec = at<uint8_t *>(c, RECORD);
+        if (!rec) return 100;
+        int32_t mx = at<uint16_t>(rec, 0x692);
+        uint8_t level = at<uint8_t>(c, DIFFICULTY_BYTE);
+        if (level != 1) {
+            uint8_t *tbl = *(uint8_t **) 0x006E4154;
+            if (!tbl) return 100;
+            mx = (int32_t) (at<int16_t>(tbl, 0xE1 + 2 * level) * mx) / 100;
+        }
+        if (mx <= 0) return 100;
+        int64_t pct = (int64_t) at<int32_t>(c, HEALTH) * 100 / mx;
+        return pct > 1000 ? 1000 : (int) pct;
+    }
+    // the game's own heal trigger: health % below the byte at 0x6F28CE (fun_488840); the body job wins down to
+    // HEAL_MIN_PERCENT, but never above the game's threshold (floor = min of the two)
+    int healFloor() { int t = *(uint8_t *) 0x006F28CE; return t < HEAL_MIN_PERCENT ? t : HEAL_MIN_PERCENT; }
+    bool healthyEnough(uint8_t *c) { return healthPercent(c) >= healFloor(); }
+    bool reallyHurt(uint8_t *c) { return ((low_health_fn) 0x00488840)(c) != 0; }
     struct StateSnap { uint32_t st, target; int group; bool ok; const char *what; };
     // Walking (6..9) counts only when the target state is a room job; a walk to idle, to an action point, to pay (187),
     // to eat/sleep or anything else stays untouched (scripted orders and needs are never interrupted).
@@ -210,6 +238,7 @@ namespace {
         bool walking = s.st >= 6 && s.st <= 9;
         if (!walking && isFreeState(s.st)) { s.ok = true; s.what = "idle / doing nothing / wandering"; }
         else if (const char *r = roomJobName(walking ? s.target : s.st)) { s.ok = true; s.what = r; }
+        else if (walking && s.target == 81 && reallyHurt(c) && healthyEnough(c)) { s.ok = true; s.what = "walking to the Lair to heal (health is 25% or more: the body job wins)"; }
         else s.what = walking ? "walking somewhere that is not a room job" : "a state that is never interrupted";
         return s;
     }
@@ -224,7 +253,10 @@ namespace {
     std::unordered_map<uint16_t, uint32_t> g_skipScan, g_skipLog;   // by tag: game tick + 1 of the last scan / log line
     std::unordered_map<uint16_t, int> g_winLines;      // by tag: look lines logged in the current post-fight window (max 10)
     std::unordered_map<uint16_t, uint32_t> g_winLast;  // by tag: game tick + 1 of the last window line
-    constexpr int MAX_WINDOW_LINES = 10;
+    constexpr int MAX_WINDOW_LINES = 30;
+    std::unordered_map<uint16_t, uint32_t> g_handLast;  // by tag: game tick + 1 when he was last in the Hand or a post-drop state
+    std::unordered_map<uint16_t, const char *> g_winLabel;   // by tag: what opened the look window
+    std::unordered_map<uint16_t, std::string> g_winSig;      // by tag: state + outcome of the last logged look (only changes are logged)
     int g_seenCreatures = 0, g_seenBodies = 0;         // candidates the last look found (for the "no room" line)
     char g_refusal[480] = "";                          // why the game refused the candidates of the last look (diagnostics)
     uint32_t g_lastTick = 0;
@@ -431,13 +463,20 @@ namespace {
         auto last = g_winLast.find(tag);
         if (!force && last != g_winLast.end() && now + 1 - last->second < SKIP_SCAN_SECONDS * ticksPerSecond()) return;
         g_winLast[tag] = now + 1;
+        // a window can run 30 s: log a look only when his state or the outcome changed (and every real try)
+        char sig[200];
+        snprintf(sig, sizeof sig, "%u/%u/%s", (unsigned) sn.st, (unsigned) sn.target, outcome);
+        std::string &prev = g_winSig[tag];
+        if (!force && prev == sig) return;
+        prev = sig;
         ++n;
         char facts[420], where[160], fallen[600];
         funnelText(c, facts, sizeof facts);
         describe(sn, where, sizeof where);
         fallenText(c, fallen, sizeof fallen);
-        mc::log("Sejanus %u look %d/%d after the fight (tick %u): %s [%s]; %s; fallen near him: %s", (unsigned) tag, n, MAX_WINDOW_LINES,
-                (unsigned) now, outcome, where, facts, fallen[0] ? fallen : "none");
+        auto lab = g_winLabel.find(tag);
+        mc::log("Sejanus %u look %d after %s (tick %u): %s [%s]; %s; fallen near him: %s", (unsigned) tag, n,
+                lab != g_winLabel.end() ? lab->second : "the fight", (unsigned) now, outcome, where, facts, fallen[0] ? fallen : "none");
     }
 
     // 1) an unconscious creature on a tile within 8 tiles: the Imp's fun_46D810 does the rest
@@ -538,12 +577,14 @@ namespace {
             if (t && at<int32_t>(t, HEALTH) > 0 && isEnemyOf(c, t)) return W_FIGHT_TARGET;
         }
         if (!sn.ok) return W_STATE;
-        if (((low_health_fn) 0x00488840)(c)) return W_LOW_HEALTH;
+        // hurt: the game's heal behaviour stays only below 25% health; above it the body job wins and he heals afterwards
+        if (((low_health_fn) 0x00488840)(c) && !healthyEnough(c)) return W_LOW_HEALTH;
         // Hunger / sleep: from a room job the game is about to send him to eat or sleep, so do not steal that moment.
         // From an idle state a pending need means the game found no food or bed just now, so he may work meanwhile.
         bool freeNow = isFreeState(sn.st);
         if (!freeNow && hungerDue(c)) return W_HUNGRY;
-        if (!freeNow && sleepDue(c)) return W_SLEEPY;
+        bool healWalk = sn.st >= 6 && sn.st <= 9 && sn.target == 81;   // a heal walk is also 'sleep needed': not a reason to wait
+        if (!freeNow && !healWalk && sleepDue(c)) return W_SLEEPY;
         return W_NONE;
     }
 
@@ -568,6 +609,34 @@ namespace {
                 (unsigned) tag, creatures, bodies, noRoom ? "the game would not take them" : "skips them",
                 noRoom ? "no job started" : why, buf, (unsigned) at<uint32_t>(c + CSTATE, CS_MOOD));
         if (noRoom) mc::log("Sejanus %u refusal detail: %s", (unsigned) tag, g_refusal[0] ? g_refusal : "(none recorded)");
+    }
+
+    void openWindow(uint8_t *c, uint32_t now, const char *label) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        g_lastTry.erase(tag);
+        g_skipScan.erase(tag);
+        g_window[tag] = now + 1 + FIGHT_WINDOW_SECONDS * ticksPerSecond();
+        g_winLabel[tag] = label;
+        g_winLines.erase(tag);
+        g_winLast.erase(tag);
+        g_winSig.erase(tag);
+    }
+
+    // The Hand: while he is held or in one of its post-drop states nothing is done. Once he has been out of them for
+    // HAND_SETTLE_SECONDS (76 -> 1 -> 255 passes through state 1 for a tick) a fresh look window opens.
+    // Returns true while the settle time runs (no look, no job start).
+    bool trackHand(uint8_t *c, uint32_t now, uint32_t st) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        bool handish = (at<uint32_t>(c, FLAGS1) & F1_IN_HAND) || isHandState(st);
+        if (handish) { g_handLast[tag] = now + 1; return false; }
+        auto h = g_handLast.find(tag);
+        if (h == g_handLast.end()) return false;
+        if (now + 1 - h->second < HAND_SETTLE_SECONDS * ticksPerSecond()) return true;
+        g_handLast.erase(h);
+        openWindow(c, now, "the Hand dropped him");
+        mc::log("Sejanus %u: the Hand let him go and the landing states are over (state %u), looks for bodies now and every %u s for up to %u s (tick %u)",
+                (unsigned) tag, (unsigned) st, (unsigned) TRY_FIGHT_SECONDS, (unsigned) FIGHT_WINDOW_SECONDS, (unsigned) now);
+        return false;
     }
 
     // His fight is over: he leaves the fight group, or the enemy he was fighting is dead / unconscious / gone.
@@ -598,12 +667,8 @@ namespace {
             }
         }
         if (ended) {
-            g_lastTry.erase(tag);
-            g_skipScan.erase(tag);
-            g_window[tag] = now + 1 + FIGHT_WINDOW_SECONDS * ticksPerSecond();
-            g_winLines.erase(tag);
-            g_winLast.erase(tag);
-            mc::log("Sejanus %u: fight over (%s), looks for bodies now and every %u s for %u s (tick %u)", (unsigned) tag, ended,
+            openWindow(c, now, "the fight");
+            mc::log("Sejanus %u: fight over (%s), looks for bodies now and every %u s for up to %u s (tick %u)", (unsigned) tag, ended,
                     (unsigned) TRY_FIGHT_SECONDS, (unsigned) FIGHT_WINDOW_SECONDS, (unsigned) now);
         }
     }
@@ -624,6 +689,7 @@ namespace {
         bool holding = at<uint16_t>(c, DRAGGING) != 0;
         uint32_t flags1 = at<uint32_t>(c, FLAGS1);
         trackFight(c, now);
+        bool handSettling = trackHand(c, now, st);
 
         // fighting, possession, being picked up: the job ends at once
         if ((active || holding) && ((flags1 & (F1_POSSESSED | F1_IN_HAND | F1_LEAVING)) || stateGroup(c) == GROUP_FIGHTING
@@ -643,6 +709,7 @@ namespace {
             return;
         }
         if (holding) { abortJob(c, "dragging a body without a job"); return; }
+        if (handSettling) return;
         auto win = g_window.find(tag);
         bool windowOn = win != g_window.end() && now + 1 < win->second;
         if (win != g_window.end() && !windowOn) g_window.erase(win);
@@ -663,6 +730,7 @@ namespace {
         g_seenCreatures = g_seenBodies = 0;
         bool creature = tryCreature(c);
         bool started = creature || tryBody(c);
+        if (why == W_NONE && windowOn) g_window.erase(tag);   // he was free and made a real try: the window has done its job
         if (windowOn) {
             char out[560];
             if (started) snprintf(out, sizeof out, "started a body job");
@@ -689,7 +757,7 @@ namespace {
 
     void resetState() {
         g_active.clear(); g_lastTry.clear(); g_traceLines.clear(); g_window.clear(); g_fightTarget.clear(); g_inFight.clear();
-        g_skipScan.clear(); g_skipLog.clear(); g_winLines.clear(); g_winLast.clear(); g_lastTick = 0;
+        g_skipScan.clear(); g_skipLog.clear(); g_winLines.clear(); g_winLast.clear(); g_handLast.clear(); g_winLabel.clear(); g_winSig.clear(); g_lastTick = 0;
     }
 
     // replaces `call 0x511180` (CWorld::fun_511180, ret, no stack args) in CGameComponent::mainGuiLoop, which runs
