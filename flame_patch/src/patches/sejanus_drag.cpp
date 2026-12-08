@@ -78,6 +78,7 @@ namespace {
     constexpr uint32_t TRY_FIGHT_SECONDS = 1, FIGHT_WINDOW_SECONDS = 30;   // after a fight / a Hand drop: look every 1 s, up to 30 s,
                                                                        // until he is free and has made one real try
     constexpr uint32_t HAND_SETTLE_SECONDS = 1;                            // free for this long after the Hand's states before the window starts
+    constexpr int32_t NEED_WALK_RANGE = 4 * TILE;                              // a body this close beats a walk to eat / sleep (NOTES section 4, fifth test)
     constexpr int HEAL_MIN_PERCENT = 25;                                   // at or above this health % the body job wins over walking to heal
     constexpr uint32_t SKIP_SCAN_SECONDS = 1, SKIP_LOG_SECONDS = 10;       // "why not" diagnostics
     constexpr bool ALLOW_PATROL = false;   // patrol states 173..175 are shared with scripted patrols: off (NOTES section 4)
@@ -227,9 +228,41 @@ namespace {
     int healFloor() { int t = *(uint8_t *) 0x006F28CE; return t < HEAL_MIN_PERCENT ? t : HEAL_MIN_PERCENT; }
     bool healthyEnough(uint8_t *c) { return healthPercent(c) >= healFloor(); }
     bool reallyHurt(uint8_t *c) { return ((low_health_fn) 0x00488840)(c) != 0; }
-    struct StateSnap { uint32_t st, target; int group; bool ok; const char *what; };
+    struct StateSnap { uint32_t st, target; int group; bool ok; bool needWalk; const char *what; };
+    // rooms of one type in his keeper's list (fun_4C5FD0 walks player+0x36, as the game's own room checks do)
+    int roomCount(uint8_t *c, uint32_t type) {
+        uint8_t *player = at<uint8_t *>(c, PLAYER);
+        return player ? ((count_rooms_fn) 0x004C5FD0)(player, type) : 0;
+    }
+    int32_t hungerStep(uint8_t *c);   // defined below, with hungerDue
+    bool tileIsOurs(uint8_t *c, uint8_t *thing);
+    // Is a body job possible right now for a body within `range`? Takeable (same filters as collectCreatures /
+    // countBodies) and its destination room exists: Prison (11) for an enemy, a Lair (2) for his own creature
+    // (or the creature already has a Lair, +0x3B7), Graveyard (14) for a dead body.
+    bool bodyJobPossible(uint8_t *c, int32_t range) {
+        bool possible = false;
+        forEachCreature([&](uint8_t *o) {
+            if (possible || o == c) return;
+            if (!(at<uint32_t>(o, FLAGS1) & F1_UNCONSCIOUS) || at<int32_t>(o, HEALTH) <= 0) return;
+            if (at<uint16_t>(o, BEING_DRAGGED_MARK) || !within(c, o, range) || beingDragged(o) || !tileIsOurs(c, o)) return;
+            bool mine = at<uint16_t>(o, OWNER) == at<uint16_t>(c, OWNER);
+            if (mine ? (at<uint16_t>(o, 0x3B7) != 0 || roomCount(c, 2) > 0) : roomCount(c, 11) > 0) possible = true;
+        });
+        if (possible || roomCount(c, 14) == 0) return possible;
+        uint8_t *neutral = thingByTag(neutralPlayer());
+        uint8_t *b = neutral ? thingByTag(at<uint16_t>(neutral, PLAYER_BODY_FIRST)) : nullptr;
+        for (int guard = 0; b && !possible && guard < 4096; ++guard) {
+            uint8_t *next = thingByTag(at<uint16_t>(b, NEXT_OWNED));
+            if (at<uint32_t>(b, THING_TYPE) == 6 && at<uint16_t>(b, BODY_CLAIM) == 0 && within(c, b, range) &&
+                tileIsOurs(c, b) && !beingDragged(b)) possible = true;
+            b = next;
+        }
+        return possible;
+    }
     // Walking (6..9) counts only when the target state is a room job; a walk to idle, to an action point, to pay (187),
-    // to eat/sleep or anything else stays untouched (scripted orders and needs are never interrupted).
+    // anything else stays untouched (scripted orders are never interrupted). Exception: a non-urgent walk to eat (92) or to
+    // the Lair (81) when a body job is possible within 4 tiles, health is at the heal floor or above, and hunger is below
+    // 2x the game's trigger (whyNot checks that last part).
     StateSnap snapState(uint8_t *c) {
         StateSnap s{};
         s.st = at<uint32_t>(c, STATE_ID);
@@ -239,6 +272,11 @@ namespace {
         if (!walking && isFreeState(s.st)) { s.ok = true; s.what = "idle / doing nothing / wandering"; }
         else if (const char *r = roomJobName(walking ? s.target : s.st)) { s.ok = true; s.what = r; }
         else if (walking && s.target == 81 && reallyHurt(c) && healthyEnough(c)) { s.ok = true; s.what = "walking to the Lair to heal (health is 25% or more: the body job wins)"; }
+        else if (walking && (s.target == 81 || s.target == 92) && healthyEnough(c) && bodyJobPossible(c, NEED_WALK_RANGE)) {
+            s.ok = true; s.needWalk = true;
+            s.what = s.target == 92 ? "walking to eat, not urgent (a body is within 4 tiles and its room exists: the body job wins)"
+                                    : "walking to the Lair to sleep/heal, not urgent (a body is within 4 tiles and its room exists: the body job wins)";
+        }
         else s.what = walking ? "walking somewhere that is not a room job" : "a state that is never interrupted";
         return s;
     }
@@ -380,6 +418,16 @@ namespace {
     int tilesX10(int64_t d2) {   // distance in tenths of a tile from a squared distance in 1/4096 tile units
         double d = sqrt((double) d2) / (double) TILE;
         return (int) (d * 10.0 + 0.5);
+    }
+    // The keeper's rooms by type (fun_4C5FD0): what the map really has, appended to every "game refused" line.
+    void roomCountsText(uint8_t *c, char *buf, size_t n) {
+        buf[0] = 0;
+        static const struct { uint32_t type; const char *name; } kinds[] = {
+            {11, "Prison"}, {12, "Torture"}, {2, "Lair"}, {14, "Graveyard"}, {4, "Hatchery"}};
+        appendText(buf, n, "keeper's rooms:");
+        for (auto &k : kinds) appendText(buf, n, " %s(%u) %d,", k.name, (unsigned) k.type, roomCount(c, k.type));
+        size_t len = strlen(buf);
+        if (len && buf[len - 1] == ',') buf[len - 1] = 0;
     }
     void describeRefusal(uint8_t *c, uint8_t *o) {
         uint8_t *cs = c + CSTATE;
@@ -550,17 +598,27 @@ namespace {
     // The game's own triggers (CState::fun_477C20): hunger when CState +0x4C >= record[+0x66D] scaled by the
     // per-difficulty table word [g_pObj6F2550 + 0x171 + 2*creature[+0x403]] / 100 (unscaled when that byte is 1);
     // sleep while CState +0x58 is not 0; low health = CCreature::fun_488840 (health % below the global 0x6F28CE).
-    bool hungerDue(uint8_t *c) {
+    int32_t hungerStep(uint8_t *c) {   // the game's trigger value (0 when unknown)
         uint8_t *rec = at<uint8_t *>(c, RECORD);
-        if (!rec) return false;
+        if (!rec) return 0;
         int32_t fill = at<uint8_t>(rec, REC_HUNGER_FILL), step = fill;
         uint8_t level = at<uint8_t>(c, DIFFICULTY_BYTE);
         if (level != 1) {
             uint8_t *tbl = *(uint8_t **) 0x006E4154;
-            if (!tbl) return false;
+            if (!tbl) return 0;
             step = (int32_t) (at<int16_t>(tbl, 0x171 + 2 * level) * fill) / 100;
         }
+        return step;
+    }
+    bool hungerDue(uint8_t *c) {
+        int32_t step = hungerStep(c);
         return step > 0 && at<uint32_t>(c + CSTATE, CS_HUNGER_NEED) >= (uint32_t) step;
+    }
+    // "not urgent": the hunger counter is below 2x the game's trigger. Sleep has no counter in the game (CState +0x58 is
+    // a flag, fun_477C20), so it adds no limit.
+    bool hungerNotUrgent(uint8_t *c) {
+        int32_t step = hungerStep(c);
+        return step > 0 && (int64_t) at<uint32_t>(c + CSTATE, CS_HUNGER_NEED) < 2 * (int64_t) step;
     }
     bool sleepDue(uint8_t *c) { return at<uint32_t>(c + CSTATE, CS_SLEEP_NEEDED) != 0; }
 
@@ -581,6 +639,7 @@ namespace {
         if (((low_health_fn) 0x00488840)(c) && !healthyEnough(c)) return W_LOW_HEALTH;
         // Hunger / sleep: from a room job the game is about to send him to eat or sleep, so do not steal that moment.
         // From an idle state a pending need means the game found no food or bed just now, so he may work meanwhile.
+        if (sn.needWalk) return hungerNotUrgent(c) ? W_NONE : W_HUNGRY;   // 81 / 92 walk: 2x limit, sleep flag ignored
         bool freeNow = isFreeState(sn.st);
         if (!freeNow && hungerDue(c)) return W_HUNGRY;
         bool healWalk = sn.st >= 6 && sn.st <= 9 && sn.target == 81;   // a heal walk is also 'sleep needed': not a reason to wait
@@ -608,7 +667,11 @@ namespace {
         mc::log("Sejanus %u sees %d unconscious creature(s) and %d dead body(ies) within 8 tiles but %s: %s [%s, mood %u]",
                 (unsigned) tag, creatures, bodies, noRoom ? "the game would not take them" : "skips them",
                 noRoom ? "no job started" : why, buf, (unsigned) at<uint32_t>(c + CSTATE, CS_MOOD));
-        if (noRoom) mc::log("Sejanus %u refusal detail: %s", (unsigned) tag, g_refusal[0] ? g_refusal : "(none recorded)");
+        if (noRoom) {
+            char rooms[160];
+            roomCountsText(c, rooms, sizeof rooms);
+            mc::log("Sejanus %u refusal detail: %s; %s", (unsigned) tag, g_refusal[0] ? g_refusal : "(none recorded)", rooms);
+        }
     }
 
     void openWindow(uint8_t *c, uint32_t now, const char *label) {
@@ -732,11 +795,15 @@ namespace {
         bool started = creature || tryBody(c);
         if (why == W_NONE && windowOn) g_window.erase(tag);   // he was free and made a real try: the window has done its job
         if (windowOn) {
-            char out[560];
+            char out[700];
             if (started) snprintf(out, sizeof out, "started a body job");
             else if (g_seenCreatures + g_seenBodies == 0) snprintf(out, sizeof out, "tried: nothing in range that the game could take (no candidate passed his own filters)");
-            else snprintf(out, sizeof out, "tried: the game refused %d unconscious creature(s) / %d dead body(ies): %s", g_seenCreatures, g_seenBodies,
-                          g_refusal[0] ? g_refusal : "(none recorded)");
+            else {
+                char rooms[160];
+                roomCountsText(c, rooms, sizeof rooms);
+                snprintf(out, sizeof out, "tried: the game refused %d unconscious creature(s) / %d dead body(ies): %s; %s", g_seenCreatures, g_seenBodies,
+                         g_refusal[0] ? g_refusal : "(none recorded)", rooms);
+            }
             windowLook(c, now, from, out, true);
         }
         if (started) {

@@ -41,6 +41,7 @@
 
 #include <Windows.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include "patches/keeper_spells.h"
@@ -145,6 +146,35 @@ namespace {
         mc::log("keeper spells: spell %u on %u refused: %s", (unsigned) spell, (unsigned) target, why);
     }
 
+    // How the game spends keeper gold (CPlayer::moneyRoom 0x004BA420, ret 0x10, args amount/a/b/c; read in the disassembly):
+    //   amount > 0: adds gold. amount < 0 with a == 0 (what the room builder 0x4C5CFD and the trap/door code pass): takes
+    //   |amount| out of the keeper's Treasury / heart rooms, removing gold objects (CRoom::sub_4F4510), and each removal calls
+    //   moneyRoom(-n, 1, 0, 0) which lowers the counter CPlayer+0x7E. amount < 0 with a != 0: only lowers the counter +0x7E.
+    // The treasury walk removes nothing when no room holds gold (counter-only gold, e.g. from a script), so after it the
+    // counter is checked and any rest is taken from the counter directly. Returns the gold the counter really lost.
+    int32_t treasuryGold(void *player) {
+        int32_t sum = 0;
+        uint8_t *r = thingByTag(at<uint16_t>((uint8_t *) player, 0x36));
+        for (int guard = 0; r && guard < 4096; ++guard) {
+            uint8_t k = r[0x18];
+            if (k == 1 || (k == 5 && !(r[0x9A] & 1))) sum += at<int32_t>(r, 0x49);
+            r = thingByTag(at<uint16_t>(r, 0x08));
+        }
+        return sum;
+    }
+    int32_t payGold(void *player, int32_t cost) {
+        int32_t counter0 = playerMoney(player), rooms0 = treasuryGold(player);
+        int taken = ((money_fn) 0x004BA420)(player, -cost, 0, 0, 0);
+        int32_t counter1 = playerMoney(player), rooms1 = treasuryGold(player);
+        int32_t rest = cost - (counter0 - counter1);
+        if (rest > 0) ((money_fn) 0x004BA420)(player, -rest, 1, 0, 0);
+        int32_t counter2 = playerMoney(player);
+        at<int32_t>((uint8_t *) player, 0x177) += cost;   // gold spent statistic, as the room builder does
+        mc::log("Bribe: gold counter %d -> %d -> %d (treasuries %d -> %d, treasury walk returned %d, %d taken from the counter alone)",
+                (int) counter0, (int) counter1, (int) counter2, (int) rooms0, (int) rooms1, taken, (int) (rest > 0 ? rest : 0));
+        return counter0 - counter2;
+    }
+
     // -------------------------------------------------------------------------------- Bribe
     // hero parties already bribed once (CCreature +0x417, which the game sets to 0xFF when a creature leaves the Good player,
     // see CCreature::fun_48D050). The list is written ONLY by the Bribe shot (it runs on every client in the same tick, like
@@ -215,12 +245,16 @@ namespace {
     }
 
     // -------------------------------------------------------------------------------- Resurrect
-    bool bodyOk(uint8_t *b) {
-        if (at<uint32_t>(b, THING_TYPE) != 6) return false;
-        if (((thing_bool_fn) vtable(b)[0x74 / 4])(b)) return false;                 // an Imp is carrying it
+    // null = this body can be raised, otherwise why not
+    const char *bodyRefusal(uint8_t *b) {
+        if (at<uint32_t>(b, THING_TYPE) != 6) return "not a body";
+        if (((thing_bool_fn) vtable(b)[0x74 / 4])(b)) return "an Imp is carrying it";
         uint8_t *rec = creatureRecord(b[BODY_TYPE]);
-        if (!rec) return false;
-        return (at<uint32_t>(rec, REC_FLAGS) & (RF_IS_GOOD | RF_IMMUNE_TO_TURNCOAT)) == 0;
+        if (!rec) return "no creature record for its type";
+        uint32_t f = at<uint32_t>(rec, REC_FLAGS);
+        if (f & RF_IS_GOOD) return "a hero's body";
+        if (f & RF_IMMUNE_TO_TURNCOAT) return "a lord's body";
+        return nullptr;
     }
 
     // MyCreatureCollection::createCreature (0x004B7900) refuses at `cmp [coll+0x1E], 0x1C0; jae` (the pool of things)
@@ -279,15 +313,63 @@ namespace {
         g_paid.clear();
     }
 
-    uint8_t *findBody(int32_t *pos) {
-        uint8_t *tile = tileAt(pos);
-        if (!tile) return nullptr;
-        uint8_t *t = thingByTag(at<uint16_t>(tile, 0));
-        for (int guard = 0; t && guard < 512; ++guard) {
-            if (bodyOk(t)) return t;
-            t = thingByTag(at<uint16_t>(t, THING_NEXT));
+    // World units: 1 tile = 0x1000. A dead creature lies where it fell, which is often next to the tile under the cursor
+    // (the cursor is a point on the 3D floor), and a body in a Graveyard is stored in its own slot. So the search is:
+    //   1. the things on the clicked tile and its 8 neighbours (the tile's thing chain, as the game's Raise Dead walks it),
+    //   2. every body of the neutral player (player +0x12 first body, +0x10 next), which does not depend on the tile chain.
+    // The closest raisable body (x/y distance to the click) within 1.5 tiles wins.
+    constexpr int32_t BODY_REACH = 0x1800;
+    constexpr uint32_t NEUTRAL_BODY_FIRST = 0x12, NEUTRAL_BODY_NEXT = 0x10;
+
+    int64_t dist2(const int32_t *a, const int32_t *b) {
+        int64_t dx = (int64_t) a[0] - b[0], dy = (int64_t) a[1] - b[1];
+        return dx * dx + dy * dy;
+    }
+
+    // best = closest raisable body so far; seen/why = counters for the log
+    void considerBody(uint8_t *t, const int32_t *pos, uint8_t *&best, int64_t &bestD, int &bodies, const char *&why) {
+        if (!t || at<uint32_t>(t, THING_TYPE) != 6) return;
+        ++bodies;
+        int64_t d = dist2(pos, (const int32_t *) (t + POS));
+        if (d > (int64_t) BODY_REACH * BODY_REACH) return;
+        if (const char *r = bodyRefusal(t)) { why = r; return; }
+        if (!best || d < bestD) { best = t; bestD = d; }
+    }
+
+    uint8_t *findBody(int32_t *pos, char *report = nullptr, size_t reportSize = 0) {
+        uint8_t *best = nullptr;
+        int64_t bestD = 0;
+        int bodies = 0;
+        const char *why = nullptr;
+        void *w = world();
+        int32_t width = w ? at<int32_t>((uint8_t *) w, 0x9E6) : 0, height = w ? at<int32_t>((uint8_t *) w, 0x9EA) : 0;
+        for (int dy = -1; w && dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                int32_t tx = (pos[0] >> 12) + dx, ty = (pos[1] >> 12) + dy;
+                if (tx < 0 || ty < 0 || tx >= width || ty >= height) continue;
+                int32_t p[3] = {tx << 12, ty << 12, pos[2]};
+                uint8_t *tile = tileAt(p);
+                if (!tile) continue;
+                uint8_t *t = thingByTag(at<uint16_t>(tile, 0));
+                for (int guard = 0; t && guard < 512; ++guard) {
+                    considerBody(t, pos, best, bestD, bodies, why);
+                    t = thingByTag(at<uint16_t>(t, THING_NEXT));
+                }
+            }
+        int viaTiles = bodies;
+        uint8_t *neutral = thingByTag(*(uint16_t *) 0x006F2548);
+        uint8_t *b = neutral ? thingByTag(at<uint16_t>(neutral, NEUTRAL_BODY_FIRST)) : nullptr;
+        int all = 0;
+        for (int guard = 0; b && guard < 4096; ++guard) {
+            ++all;
+            considerBody(b, pos, best, bestD, bodies, why);
+            b = thingByTag(at<uint16_t>(b, NEUTRAL_BODY_NEXT));
         }
-        return nullptr;
+        if (report && reportSize)
+            snprintf(report, reportSize, "click tile %d,%d: %d bodies in the 3x3 tiles, %d bodies in the world, nearest raisable %s%s%s",
+                     (int) (pos[0] >> 12), (int) (pos[1] >> 12), viaTiles, all, best ? "found" : "none",
+                     why ? ", last refusal: " : "", why ? why : "");
+        return best;
     }
 
     // -------------------------------------------------------------------------------- hooks
@@ -308,7 +390,14 @@ namespace {
     int __fastcall landValidator(void *player, void * /*edx*/, uint32_t spell, int32_t *pos, uint32_t flags) {
         if ((spell & 0xFF) == SP_RESURRECT) {
             if (poolFull()) { logOnce(SP_RESURRECT, 0, "the creature pool is full"); return 0; }
-            if (!pos || !findBody(pos)) { logOnce(SP_RESURRECT, 0, "no corpse that can be raised on that tile"); return 0; }
+            char report[256];
+            if (!pos || !findBody(pos, report, sizeof report)) {
+                logOnce(SP_RESURRECT, 0, "no corpse that can be raised on that tile");
+                static int32_t lastKey = -1;
+                int32_t key = pos ? ((pos[0] >> 12) << 16) ^ (pos[1] >> 12) : -2;
+                if (key != lastKey) { lastKey = key; mc::log("Resurrect: %s", pos ? report : "no position"); }
+                return 0;
+            }
         }
         return ((validate_land_fn) 0x004BB8A0)(player, spell, pos, flags);
     }
@@ -357,7 +446,8 @@ namespace {
         uint8_t level = c[LEVEL], type = c[0x36F];
         convert(shot);
         if (at<uint16_t>(c, OWNER) == before) { mc::log("Bribe: creature %u did not change sides", (unsigned) at<uint16_t>(c, TAG)); return 0; }
-        ((money_fn) 0x004BA420)(payer, -cost, 0, 0, 0);
+        int32_t paid = payGold(payer, cost);
+        if (paid != cost) mc::log("Bribe: WARNING keeper %u was charged %d gold, not %d", (unsigned) owner, (int) paid, (int) cost);
         if (party != 0xFF) g_bribedParties.push_back(party);
         mc::log("Bribe: keeper %u bought creature %u (type %u, level %u) for %d gold, party %u closed", (unsigned) owner,
                 (unsigned) at<uint16_t>(c, TAG), (unsigned) type, (unsigned) level, (int) cost, (unsigned) party);
@@ -394,6 +484,9 @@ namespace {
         uint8_t *body = findBody(pos);
         if (!body) { mc::log("Resurrect: no corpse on the tile any more (keeper %u)", (unsigned) owner); refundResurrect(owner, shot); return 0; }
         uint8_t type = body[BODY_TYPE], level = body[BODY_LEVEL];
+        mc::log("Resurrect: raising body %u (type %u, level %u) at %d,%d for the shot aimed at %d,%d", (unsigned) at<uint16_t>(body, TAG),
+                (unsigned) type, (unsigned) level, (int) (at<int32_t>(body, POS) >> 12), (int) (at<int32_t>(body, POS + 4) >> 12),
+                (int) (pos[0] >> 12), (int) (pos[1] >> 12));
         int32_t where[3];
         memcpy(where, body + POS, sizeof where);
         uint8_t *c = nullptr;
