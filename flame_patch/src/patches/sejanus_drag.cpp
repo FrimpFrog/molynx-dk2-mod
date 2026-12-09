@@ -78,6 +78,7 @@ namespace {
     constexpr uint32_t TRY_FIGHT_SECONDS = 1, FIGHT_WINDOW_SECONDS = 30;   // after a fight / a Hand drop: look every 1 s, up to 30 s,
                                                                        // until he is free and has made one real try
     constexpr uint32_t HAND_SETTLE_SECONDS = 1;                            // free for this long after the Hand's states before the window starts
+    constexpr int32_t CUT_RANGE = 2 * TILE;                                    // a body this close ends the post-drop recovery early (NOTES section 4, Fix v7)
     constexpr int32_t NEED_WALK_RANGE = 4 * TILE;                              // a body this close beats a walk to eat / sleep (NOTES section 4, fifth test)
     constexpr int HEAL_MIN_PERCENT = 25;                                   // at or above this health % the body job wins over walking to heal
     constexpr uint32_t SKIP_SCAN_SECONDS = 1, SKIP_LOG_SECONDS = 10;       // "why not" diagnostics
@@ -292,6 +293,8 @@ namespace {
     std::unordered_map<uint16_t, int> g_winLines;      // by tag: look lines logged in the current post-fight window (max 10)
     std::unordered_map<uint16_t, uint32_t> g_winLast;  // by tag: game tick + 1 of the last window line
     constexpr int MAX_WINDOW_LINES = 30;
+    std::unordered_map<uint16_t, uint32_t> g_handDrop;  // by tag: present from the Hand's grab/hold/landing states until he is out of all Hand states
+    std::unordered_map<uint16_t, uint32_t> g_recoveryCut;   // by tag: state (250 or 255) whose timer was already shortened
     std::unordered_map<uint16_t, uint32_t> g_handLast;  // by tag: game tick + 1 when he was last in the Hand or a post-drop state
     std::unordered_map<uint16_t, const char *> g_winLabel;   // by tag: what opened the look window
     std::unordered_map<uint16_t, std::string> g_winSig;      // by tag: state + outcome of the last logged look (only changes are logged)
@@ -685,13 +688,47 @@ namespace {
         g_winSig.erase(tag);
     }
 
+    // Fix v7 (NOTES section 4): after a Hand drop the game keeps him in state 255 (record[+0x74C] ticks, handler 0x4810E0:
+    // ends when tick - cs[+0x18] >= record[+0x74C], cs[+0x18] = tick the state was entered, set by setCurrentState 0x476F93)
+    // and, on his keeper's land, in state 250 (handler 0x481CF0: ends when cs[+0x7E] + 0x32 <= tick). Both handlers end
+    // through their own exit code, so the timer is moved back and the game does the rest on the next tick (255 -> 257 ->
+    // 250 / 1, 250 -> 1 = the dispatcher's setCurrentState(1) when a handler returns 0, 0x4772B0). Only when a body he would
+    // take is within CUT_RANGE (same filters as the look). 257 is not a timer (it is the landing check) and is left alone.
+    void cutRecovery(uint8_t *c, uint32_t now, uint32_t st) {
+        uint16_t tag = at<uint16_t>(c, TAG);
+        auto done = g_recoveryCut.find(tag);
+        if (done != g_recoveryCut.end() && done->second == st) return;
+        uint8_t *cs = c + CSTATE;
+        int32_t left = 0;
+        if (st == 250) {
+            left = (int32_t) (at<uint32_t>(cs, 0x7E) + 0x32 - now);
+        } else {
+            uint8_t *rec = at<uint8_t *>(c, RECORD);
+            if (!rec) return;
+            left = (int32_t) (at<uint32_t>(rec, 0x74C) - (now - at<uint32_t>(cs, 0x18)));
+        }
+        if (left < 2 || left > 1000) return;   // about to end anyway, or not a timer we understand
+        if (!bodyJobPossible(c, CUT_RANGE)) { g_recoveryCut[tag] = st; return; }   // look again only after the state changes
+        g_recoveryCut[tag] = st;
+        if (st == 250) at<uint32_t>(cs, 0x7E) = now - 0x32;                      // 0x7E + 0x32 == now: the handler exits next tick
+        else at<uint32_t>(cs, 0x18) = now - at<uint32_t>(at<uint8_t *>(c, RECORD), 0x74C);   // elapsed == record[+0x74C]
+        mc::log("Sejanus %u: Hand drop next to a body: recovery cut short (state %u, saved %d ticks)", (unsigned) tag, (unsigned) st, (int) left);
+    }
+
     // The Hand: while he is held or in one of its post-drop states nothing is done. Once he has been out of them for
     // HAND_SETTLE_SECONDS (76 -> 1 -> 255 passes through state 1 for a tick) a fresh look window opens.
     // Returns true while the settle time runs (no look, no job start).
     bool trackHand(uint8_t *c, uint32_t now, uint32_t st) {
         uint16_t tag = at<uint16_t>(c, TAG);
         bool handish = (at<uint32_t>(c, FLAGS1) & F1_IN_HAND) || isHandState(st);
-        if (handish) { g_handLast[tag] = now + 1; return false; }
+        if ((at<uint32_t>(c, FLAGS1) & F1_IN_HAND) || st == 75 || st == 76 || st == 78) g_handDrop[tag] = now + 1;
+        if (handish) {
+            g_handLast[tag] = now + 1;
+            if ((st == 250 || st == 255) && g_handDrop.count(tag)) cutRecovery(c, now, st);
+            return false;
+        }
+        g_handDrop.erase(tag);
+        g_recoveryCut.erase(tag);
         auto h = g_handLast.find(tag);
         if (h == g_handLast.end()) return false;
         if (now + 1 - h->second < HAND_SETTLE_SECONDS * ticksPerSecond()) return true;
@@ -824,7 +861,7 @@ namespace {
 
     void resetState() {
         g_active.clear(); g_lastTry.clear(); g_traceLines.clear(); g_window.clear(); g_fightTarget.clear(); g_inFight.clear();
-        g_skipScan.clear(); g_skipLog.clear(); g_winLines.clear(); g_winLast.clear(); g_handLast.clear(); g_winLabel.clear(); g_winSig.clear(); g_lastTick = 0;
+        g_skipScan.clear(); g_skipLog.clear(); g_winLines.clear(); g_winLast.clear(); g_handLast.clear(); g_handDrop.clear(); g_recoveryCut.clear(); g_winLabel.clear(); g_winSig.clear(); g_lastTick = 0;
     }
 
     // replaces `call 0x511180` (CWorld::fun_511180, ret, no stack args) in CGameComponent::mainGuiLoop, which runs
