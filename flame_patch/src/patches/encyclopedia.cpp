@@ -3,11 +3,10 @@
 // Sacrifice Encyclopedia for DKII.EXE 1.70 run by Flame f6e2a3d.
 //
 // What the player sees
-//   - A Temple button in the control panel's top row, right after the Objective and Player Info buttons (the
-//     "message tab" group). It has the same frame, size (88 x 128) and three states as those buttons. Its art is
-//     GUI\Tabs\Messages\mt-sacrifice-00/01/02 (MoreCreatures EngineTextures), made from the game's own
-//     mt-objective frame and Temple room icon. The event-message icons that appear to its right start one slot later.
-//     A click pauses like Esc does and opens the Encyclopedia.
+//   - A book button in the control panel's tab row, right after the Workshop (hammer) tab, the same size (128 x 128)
+//     and frame as the tabs. Its art is GUI\Tabs\Messages\mt-sacrifice-00/01/02 (MoreCreatures EngineTextures), made
+//     from the game's own riveted "throw book" icon. The panel-size arrows and the Objective / Player Info / event
+//     message group move one tab to the right. A click pauses like Esc does and opens the Encyclopedia.
 //   - "Encyclopedia of Sacrifices" in the Esc menu (right column, under Restart Level) opens it too.
 //   - The Encyclopedia (window 54, the Esc menu's frame): EVERY Temple recipe of this level, always shown in full,
 //     read live from the world (CWorld::sacrifices, the table the Temple itself uses). Two columns, 17 rows each,
@@ -15,8 +14,8 @@
 //   - Buttons: Previous / Next page, Continue Game (closes the menu), Back (to the Esc menu).
 //
 // GUI: window 54 and the Esc menu entry are laid into Flame's own recompiled layout (game_layout(),
-// win_esc_options.cpp) by apply.py. The panel button is added to the Objective/notifications window's button list
-// (ActivePanel_ObjectiveAndNotifications_layout()) when window 54 is first built, after a shape check. Everything uses
+// win_esc_options.cpp) by apply.py. The book button is added to the tab row's button list (ActivePanel_PanelTabs_layout())
+// when window 54 is first built, after a shape check (see addPanelButton). Everything uses
 // the game's own button kinds, frame, renderers (0x004129E0 icons, 0x00428A30 menu items), fonts and printText.
 //
 // Hooks (address: expected bytes -> new bytes), all-or-nothing, logged to flame\molynx.log:
@@ -26,7 +25,8 @@
 //     0x0052CB6A  68 37 1D 00 00     push 277*27       -> push 280*27
 //     0x0052CBA8  BB 15 01 00 00     mov ebx, 277      -> mov ebx, 280
 //     0x0052CBDE  BE 34 7E 6A 00     mov esi, table+44 -> the copy's
-//     0x0052CC5A  81 FE DD C8 6A 00  cmp esi, end      -> the copy's
+//     0x0052CC5A  81 FE DD C8 6A 00  cmp esi, end      -> the copy's (at run time Flame's loader has already turned
+//                                                       0x006AC8DD into its own nameList + 0x3D: see patchIconTable)
 // If they are not patched, the panel button is not added (it would point past the 277 surfaces); the Esc entry and
 // the Encyclopedia still work.
 //
@@ -86,14 +86,21 @@ namespace {
         return c.mb;
     }
 
-    // print at a spot given in the GUI's 2560 x 1920 space, relative to the button's top-left
-    int print(dk2::CButton *btn, dk2::CDefaultPlayerInterface *d, int dx, int dy, uint8_t *mb, dk2::FontObj &font, uint8_t bright) {
+    // print at a spot given in the GUI's 2560 x 1920 space, relative to the button's top-left.
+    // printText (0x0042CB60) draws into the menu's shared text view (_options). Its 7th argument CLEARS that whole view
+    // first (0x0042CBB4 -> RtGuiView_42C9B0), its last argument UPLOADS the whole view to the screen textures afterwards
+    // (0x0042CDA5 -> 0x0042CDF0, one texture upload per 128x32 block of the screen). The game's menu items do each once
+    // per frame: the window's first item clears (btn_arg1 bit 0), its last item uploads (bit 1); see 0x00428B3F.
+    // So: our title (the window's first button) clears, the Back button (its last, the game's renderer, btn_arg1 2)
+    // uploads, and every other line of ours does neither.
+    enum { PLAIN = 0, CLEAR = 1, UPLOAD = 2 };
+    int print(dk2::CButton *btn, dk2::CDefaultPlayerInterface *d, int dx, int dy, uint8_t *mb, dk2::FontObj &font, uint8_t bright, int flags = PLAIN) {
         dk2::AABB at = *(dk2::AABB *) &btn->pos;
         dk2::AABB v{at.minX + dx, at.minY + dy, at.minX + dx + COL_W, at.minY + dy + ROW_H};
         dk2::AABB tmp;
         dk2::AABB s = *d->cgui_manager.scaleAabb_2560_1920(&tmp, &v);
         dk2::Bgraf color{bright, bright, bright, 0, 0};
-        return d->printText(&d->_options, s.minX, s.minY, mb, &color, 0x11, 0, font, 1);
+        return d->printText(&d->_options, s.minX, s.minY, mb, &color, 0x11, (flags & CLEAR) ? 1 : 0, font, (flags & UPLOAD) ? 1 : 0);
     }
 
     // ------------------------------------------------------------------ data
@@ -144,8 +151,11 @@ namespace {
     MbCache c_page;
 
     int __cdecl renderTitle(dk2::CButton *btn, dk2::CDefaultPlayerInterface *d) {
-        if (btn->f5D_isVisible != 1) return 0;
-        return print(btn, d, 0, 0, mbOf(c_title, "Encyclopedia of Sacrifices"), dk2::FontObj_1_instance, 255);
+        if (btn->f5D_isVisible != 1 || !d->inMenu) return 0;
+        // only one menu page at a time: the Esc menu windows (22..35) are not drawn under the Encyclopedia
+        for (int id = ESC_FIRST; id <= ESC_LAST; id++)
+            if (dk2::CWindow *w = window(d, id)) if (w->f44_isCurrent) w->f44_isCurrent = 0;
+        return print(btn, d, 0, 0, mbOf(c_title, "Encyclopedia of Sacrifices"), dk2::FontObj_1_instance, 255, CLEAR);
     }
 
     // the page (also closes the window when the menu was closed some other way, e.g. by Esc)
@@ -156,14 +166,14 @@ namespace {
         }
         if (btn->f5D_isVisible != 1) return 0;
         rebuild(false);
-        if (g_n == 0) return print(btn, d, COL_X[0], 0, mbOf(c_empty, "There are no sacrifices in this realm."), dk2::FontObj_3_instance, 220);
+        if (g_n == 0) return print(btn, d, COL_X[0], 0, mbOf(c_empty, "There are no sacrifices in this realm."), dk2::FontObj_2_instance, 220);
         int first = g_page * 2 * RPC;
         for (int r = first; r < g_rowCount && r < first + 2 * RPC; r++) {
             const Row &row = g_rows[r];
             int col = (r - first) / RPC, line = (r - first) % RPC;
             int x = COL_X[col], y = line * ROW_H;
             if (row.entry >= 0)
-                print(btn, d, x + 40, y, g_mb[row.entry], dk2::FontObj_3_instance, 230);
+                print(btn, d, x + 40, y, g_mb[row.entry], dk2::FontObj_2_instance, 230);
             else if (row.group >= 0)
                 print(btn, d, x, y, mbOf(c_group[row.group], groupTitle(row.group)), dk2::FontObj_1_instance, 255);
         }
@@ -182,9 +192,13 @@ namespace {
 
     int __cdecl renderPageNumber(dk2::CButton *btn, dk2::CDefaultPlayerInterface *d) {
         if (btn->f5D_isVisible != 1 || !d->inMenu || g_pages < 2) return 0;
-        std::snprintf(g_pageText, sizeof(g_pageText), "Page %d of %d", g_page + 1, g_pages);
-        c_page.src = nullptr;   // the text changes with the page
-        return print(btn, d, 0, 0, mbOf(c_page, g_pageText), dk2::FontObj_3_instance, 200);
+        static int shown = -1;
+        if (shown != g_page * 1000 + g_pages) {   // re-encode only when the page changes
+            shown = g_page * 1000 + g_pages;
+            std::snprintf(g_pageText, sizeof(g_pageText), "Page %d of %d", g_page + 1, g_pages);
+            c_page.src = nullptr;
+        }
+        return print(btn, d, 0, 0, mbOf(c_page, g_pageText), dk2::FontObj_2_instance, 200);
     }
 
     int __cdecl renderEscEntry(dk2::CButton *btn, dk2::CDefaultPlayerInterface *d) {   // looks like 0x00428A30's items
@@ -235,6 +249,22 @@ namespace {
             {0x0052CBDE, op({0xBE}, (uint32_t) ICON_TABLE + 0x44), op({0xBE}, first)},
             {0x0052CC5A, op({0x81, 0xFE}, (uint32_t) ICON_TABLE + 0x44 + ICON_COUNT * ICON_REC), op({0x81, 0xFE}, end)},
         };
+        // The loop's end, 0x006AC8DD, lies inside the game's nameList (0x006AC8A0, 38 x 48 bytes), a global that Flame
+        // replaces (src/replace_globals.txt). Flame's loader rewrites every VA32 reference into a replaced global to the
+        // same offset in Flame.dll's copy (flame_loader connectFlameAndDkii: newTo = flame address + offset), so at run
+        // time this immediate is (Flame's nameList) + 0x3D, not 0x006AC8DD. Accept that value too, after checking that it
+        // really is a nameList: its records 0 and 1 are {0, ""} and {1, "GUI_BUTTON_TAB_ROOMS"} (Flame's CGuiManager.cpp).
+        // (Flame's own loop then ran on past record 276 into nameList's old bytes until a garbage record failed to load;
+        // with the copy's end it stops after record 279, as the game did before Flame.)
+        uint32_t runEnd = *(const uint32_t *) (sites[3].at + 2);
+        if (runEnd != 0x006AC8DD) {
+            const uint8_t *nl = (const uint8_t *) (uintptr_t) (runEnd - 0x3D);
+            bool isNameList = !IsBadReadPtr(nl, 2 * 0x30) && *(const int32_t *) nl == 0 && nl[4] == 0
+                              && *(const int32_t *) (nl + 0x30) == 1 && std::strcmp((const char *) nl + 0x34, "GUI_BUTTON_TAB_ROOMS") == 0;
+            if (isNameList) sites[3].was = op({0x81, 0xFE}, runEnd);
+            mc::log("encyclopedia: icon loop end is %08X (%s)", (unsigned) runEnd,
+                    isNameList ? "Flame's relocated nameList + 3D, as expected" : "NOT a nameList");
+        }
         for (const Site &s : sites)
             if (std::memcmp((void *) s.at, s.was.data(), s.was.size()) != 0) {
                 mc::log("NOT patched encyclopedia panel icons at %08X: the game's bytes differ", (unsigned) s.at);
@@ -266,35 +296,53 @@ namespace {
         };
     }
 
-    // Objective/notifications window (39): [Objective x0][Player Info x88][notification slots x176, 264, ...]
-    //                                   -> [Objective x0][Player Info x88][Encyclopedia x176][notification slots x264, ...]
+    // The tab row (Flame src/dk2/gui/game/active_panel/win_panel_tabs.cpp, window 18 at x472, 672 wide):
+    //   [Creatures x0][Rooms x136][Spells x272][Workshop x408][panel size arrows x544, 88 wide]
+    // -> [Creatures x0][Rooms x136][Spells x272][Workshop x408][Encyclopedia x544][panel size arrows x680]  (808 wide)
+    // and the Objective / Player Info / event-message window (39, x1112, 948 wide) moves right by the same 136:
+    //   x1248, 812 wide, so it still ends at x2060, before the alarm banner (window 43 at x2080). The wooden bar behind
+    //   the row is drawn by the tab window's own callback (0x00418EE0) from the tab window's origin to x2080, so it
+    //   is unchanged.
+    constexpr int BOOK_STEP = 136;   // one tab: 128 wide + 8 gap
     void addPanelButton() {
         if (!g_iconsOk) return;
-        dk2::WindowCfg *w = ActivePanel_ObjectiveAndNotifications_layout();
-        if (!w || !w->pButtonCfg_list) return;
-        dk2::ButtonCfg *src = w->pButtonCfg_list;
+        dk2::WindowCfg *tabs = ActivePanel_PanelTabs_layout();
+        dk2::WindowCfg *msgs = ActivePanel_ObjectiveAndNotifications_layout();
+        if (!tabs || !tabs->pButtonCfg_list || !msgs) return;
+        dk2::ButtonCfg *src = tabs->pButtonCfg_list;
         if (!g_panelButtons.empty() && src == g_panelButtons.data()) return;   // done already
         int n = 0;
-        while (src[n].idx != 0xFFFFFFFF && n < 64) n++;
-        bool shape = n >= 3 && src[0].leftClickHandler == (void *) dk2::CButton_handleLeftClick_4288C0 && src[0].x == 0
-                     && src[1].leftClickHandler == (void *) dk2::CButton_handleLeftClick_4247F0 && src[1].x == 88 && src[1].w == 88;
-        for (int i = 2; shape && i < n; i++) shape = src[i].leftClickHandler == (void *) dk2::CButton_handleLeftClick_423F50;
-        if (!shape) { mc::log("NOT patched encyclopedia panel button: the Objective/notifications layout is not the expected one"); return; }
-        g_panelButtons.assign(src, src + 2);
-        dk2::ButtonCfg mine = src[0];                       // the Objective button's kind, frame, size, sound and state count
+        while (src[n].idx != 0xFFFFFFFF && n < 16) n++;
+        bool shape = n == 5 && tabs->x == 472 && tabs->w == 672 && msgs->x == 1112 && msgs->w == 948;
+        for (int i = 0; shape && i < 4; i++)
+            shape = src[i].leftClickHandler == (void *) dk2::CButton_handleLeftClick_416C20 && src[i].x == i * BOOK_STEP && src[i].w == 128;
+        shape = shape && src[4].leftClickHandler == (void *) dk2::CButton_handleLeftClick_4167D0 && src[4].x == 4 * BOOK_STEP;
+        if (!shape) { mc::log("NOT patched encyclopedia tab button: the panel tab row is not the expected one"); return; }
+        g_panelButtons.assign(src, src + 4);                // the four tabs, untouched
+        dk2::ButtonCfg mine = src[3];                       // the Workshop tab's kind, size (128 x 128), sound and placement flags
         mine.idx = 720;
+        mine.f5 = 0;
         mine.leftClickHandler = (void *) onOpenFromPanel;
         mine.rightClickHandler = NULL;
-        mine.x = (int16_t) (src[1].x + src[1].w);
+        mine._nextWindowIdOnClick = 0;
+        mine.f12 = 0;
+        mine.clickHandler_arg1 = 0;
+        mine.clickHandler_arg2 = 0;
+        mine.x = (int16_t) (4 * BOOK_STEP);
         mine.f30 = 0;                                       // no tooltip string (Text.str has none for it)
-        mine.btn_arg1 = ICON_FIRST_NEW;                     // mt-sacrifice-00 (+1, +2: the other states, as 139..141)
+        mine.tickFun = NULL;                                // not a tab: no tab-selection tick
+        mine.renderFun = (void *) dk2::CButton_render_4129E0;   // the game's icon button renderer, 3 states
+        mine.btn_arg1 = ICON_FIRST_NEW;                     // mt-sacrifice-00 (+1, +2: mouse over, pressed)
+        mine.textId = 1;                                    // as the Objective button (3-state icon)
         g_panelButtons.push_back(mine);
-        for (int i = 2; i <= n; i++) {                      // the notification slots, one place right; and the end mark
-            g_panelButtons.push_back(src[i]);
-            if (i < n) g_panelButtons.back().x = (int16_t) (src[i].x + mine.w);
-        }
-        w->pButtonCfg_list = g_panelButtons.data();
-        mc::log("encyclopedia: panel button added after Player Info (%d notification slots moved right)", n - 2);
+        g_panelButtons.push_back(src[4]);                   // the panel size arrows, one tab further right
+        g_panelButtons.back().x = (int16_t) (src[4].x + BOOK_STEP);
+        g_panelButtons.push_back(src[5]);                   // end mark
+        tabs->pButtonCfg_list = g_panelButtons.data();
+        tabs->w = tabs->width = (uint16_t) (tabs->w + BOOK_STEP);
+        msgs->x = (uint16_t) (msgs->x + BOOK_STEP);
+        msgs->w = msgs->width = (uint16_t) (msgs->w - BOOK_STEP);
+        mc::log("encyclopedia: book button added to the tab row after Workshop (tab row 808 wide, messages window x1248, 812 wide)");
     }
 }
 
@@ -309,11 +357,12 @@ namespace patch::encyclopedia {
         g_pageButtons.emplace_back() = custom(COL_X[0] + 40, 1010, 560, 72, (void *) onPage, 0, (void *) renderPageButton);
         g_pageButtons.emplace_back() = custom(1100, 1010, 420, 72, NULL, 0, (void *) renderPageNumber);
         g_pageButtons.emplace_back() = custom(COL_X[1] + 640, 1010, 560, 72, (void *) onPage, 1, (void *) renderPageButton);
-        g_pageButtons.emplace_back() = {  // Continue Game: the Esc menu's own button (text 142)
+        g_pageButtons.emplace_back() = {  // Continue Game: the Esc menu's own button (text 142); btn_arg1 0: no clear, no upload
             BT_CClickButton, 3, 0, (void *) dk2::CButton_handleLeftClick_428710_toggleMenu, NULL, 0, 0, 0x00000000, 0x00000000, 0,
-            20, 1100, 1240, 72, 0, 0, 1240, 96, 0, NULL, (void *) dk2::CButton_render_428A30, 0x00000002, 142, 0x000000C7, 0x00000001, 23
+            20, 1100, 1240, 72, 0, 0, 1240, 96, 0, NULL, (void *) dk2::CButton_render_428A30, 0x00000000, 142, 0x000000C7, 0x00000001, 23
         };
-        g_pageButtons.emplace_back() = {  // Back to the Esc menu: Level Objective's own button (text 20)
+        g_pageButtons.emplace_back() = {  // Back to the Esc menu: Level Objective's own button (text 20); the LAST button,
+                                          // btn_arg1 2 = it uploads the view once per frame (as in Level Objective)
             BT_CClickButton, 3, 0, NULL, NULL, 22, 1, 0x00000001, 0x00000000, 0,
             1280, 1100, 1240, 72, 0, 0, 1240, 96, 0, (void *) dk2::fun_f34_4289D0, (void *) dk2::CButton_render_428A30, 0x00000002, 20, 0x000000B9, 0x00000001, 21
         };
@@ -338,7 +387,7 @@ namespace patch::encyclopedia {
     void init() {
         g_iconsOk = patchIconTable();
         mc::log("encyclopedia: window %d; panel icons %s", GWID_ENCYCLOPEDIA,
-                g_iconsOk ? "277 -> 280 (4/4 patched), Temple button goes after Player Info"
+                g_iconsOk ? "277 -> 280 (4/4 patched), book button goes after the Workshop tab"
                           : "NOT patched: no panel button, the Esc menu entry still opens it");
     }
 }
