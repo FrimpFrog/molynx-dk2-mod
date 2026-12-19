@@ -23,6 +23,10 @@ FLAME_EDITS = [
      ['#include "patches/encyclopedia.h"\n']),
     ("dk2/gui/game/win_esc_options.cpp", "    buttons.emplace_back() = {  // Continue Game\n",
      []),   # anchor check only; the entry goes in front of it, see main()
+    # Flame crash fix: when a hero party's first member cannot be spawned, hero_party_spawn_limit_fix still calls
+    # finalizeSpawnParty with no members, and its spawn-effect block reads sceneObjects[0] (null) -> crash (19 Dec, L1).
+    ("dk2/CWorld.cpp", "        if (v55_bool) {\n",
+     ["            if (v68_leaderCreature == nullptr) return;  // Soles: the party spawned no one\n"]),
 ]
 ESC_ENTRY = "    buttons.emplace_back() = patch::encyclopedia::esc_menu_button();  // Soles: Encyclopedia of Sacrifices\n"
 
