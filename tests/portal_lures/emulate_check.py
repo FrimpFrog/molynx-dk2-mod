@@ -115,6 +115,7 @@ def case(type_, entries, st):
     for ct in st['owned']: owned[ct] = owned.get(ct, 0) + 1
     line = [type_, len(entries)] + [x for e in entries for x in e] + [st['gold'], st['mana']]
     for d in (tiles, lure, owned): line += [len(d)] + [x for kv in d.items() for x in kv]
+    line += [1 if st.get('water') else 0]
     return holds, weight, ' '.join(map(str, line))
 
 def states(entries, rng, k=40):
@@ -144,6 +145,7 @@ def records(path):
 
 def main():
     rng = random.Random(1219)
+    rng_w = random.Random(2012)    # the water flag: its own stream, so the states drawn above are the same as before
     recs = [r for f in FILES for r in records(f)]
     for i in range(150):     # random records: every kind 0..5, odd sizes (over 255 too), odd rooms
         atts = [(rng.choice([0, 1, 1, 1, 2, 3, 4, 5]), rng.randint(0, 20), rng.choice([0, 1, 9, 25, 100, 255, 256, 300, rng.randint(0, 65535)])) for _ in range(2)]
@@ -156,15 +158,17 @@ def main():
             ent_ok += entries == exp
             if not present_all: continue
             for st in states(entries, rng):
+                st['water'] = rng_w.random() < 0.5
                 holds, weight, line = case(cid, entries, st)
-                lines.append(line); want.append((holds, holds and weight > 0)); who.append((src, cid, name, st))
+                attracted = holds and (cid != 55 or st['water'])     # the patched call: the game's answer + the Tentacle's water rule
+                lines.append(line); want.append((holds, attracted, attracted and weight > 0)); who.append((src, cid, name, st))
     out = subprocess.run([CASES], input='\n'.join(lines) + '\n', capture_output=True, text=True, check=True).stdout.split('\n')
     bad = 0
-    for (holds, lured), got, (src, cid, name, st) in zip(want, out, who):
+    for (holds, attracted, lured), got, (src, cid, name, st) in zip(want, out, who):
         g = got.split()
-        if (int(g[0]) == holds) and (int(g[1]) == lured): continue
+        if (int(g[0]) == holds) and (int(g[1]) == attracted) and (int(g[2]) == lured): continue
         bad += 1
-        if bad <= 10: print('MISMATCH', src, cid, name, 'game', holds, lured, 'mod', g, st)
+        if bad <= 10: print('MISMATCH', src, cid, name, 'game', holds, attracted, lured, 'mod', g, st)
     print(f'loader: {ent_ok}/{2 * len(recs)} attraction lists turned into runtime entries exactly as the mod reads them')
     print(f'{len(recs)} records ({sum(1 for r in recs if r[0] != "random")} from data files), {len(lines)} keeper states: '
           f'{len(lines) - bad} agree with the game, {bad} differ')

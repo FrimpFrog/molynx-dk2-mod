@@ -21,7 +21,10 @@
 //    rooms of that type (a room's total capacity; a Temple only with its Temple Hand; Prison and Combat
 //    Pit by tiles) minus 1 for every creature of that type the keeper already has; weight 0 or less
 //    means the type does not come. A type with no entries uses room type 0 (none): never.
-// So a type is lured when every entry holds AND its first room works. The game also needs the type in
+// So a type is lured when every entry holds AND its first room works.
+// The mod's one extra rule (the owner's, 2026-12-20): the Tentacle (type 55) also needs a Lair tile of the keeper's
+// own that touches Water on one of its four sides (not diagonally). portal_lures.cpp adds it to the game's attraction
+// check (the two calls of CPlayer::sub_4DC810 in the Portal code); `lairNextToWater` below is that test. The game also needs the type in
 // the level's creature pool, the AVAILABLE_VIA_PORTAL flag, no IS_UNIQUE flag (the caller checks those),
 // and room in the Portals (the tooltip's own "Creatures attracted: a / b").
 //
@@ -36,8 +39,32 @@
 
 namespace portal_lures_text {
 
-    enum : uint8_t { KIND_NONE = 0, KIND_ROOM = 1, KIND_GOLD = 2, KIND_MANA = 3, KIND_CREATURES = 4 };
+    enum : uint8_t { KIND_NONE = 0, KIND_ROOM = 1, KIND_GOLD = 2, KIND_MANA = 3, KIND_CREATURES = 4,
+                     KIND_LAIR_WATER = 0x80 /* the mod's rule, never in data */ };
     constexpr uint8_t ROOM_LAIR = 2;
+    constexpr uint8_t TYPE_TENTACLE = 55;   // Creatures.kwd and every installed Globals (checked 2026-12-20)
+
+    // ------------------------------------------------------------------ the Tentacle's water rule
+    // One map tile as the rule sees it: in the map or not, its terrain (MyMapElement +0xA), the type and owner of its
+    // room (MyMapElement +2 -> CRoom +0x18, +0x1D; 0 when it has none).
+    struct TileView { bool valid; uint8_t terrain; uint8_t roomType; uint16_t owner; };
+    // True when (x, y) is a Lair tile of `owner` with Water (terrain `water`) right, left, below or above it.
+    // `tileAt(x, y)` must say valid = false outside the map (x or y < 0, or past the edge): no wrapping to the next row.
+    template<class TileAt> bool lairTileTouchesWater(int x, int y, uint16_t owner, uint8_t water, TileAt tileAt) {
+        TileView t = tileAt(x, y);
+        if (!t.valid || t.roomType != ROOM_LAIR || t.owner != owner) return false;
+        static const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+        for (int d = 0; d < 4; ++d) {
+            TileView n = tileAt(x + dx[d], y + dy[d]);
+            if (n.valid && n.terrain == water) return true;
+        }
+        return false;
+    }
+    // Any of `tiles` (x, y pairs: the tiles of the keeper's Lairs; others are ignored) touching Water.
+    template<class Tiles, class TileAt> bool lairNextToWater(const Tiles &tiles, uint16_t owner, uint8_t water, TileAt tileAt) {
+        for (const auto &xy : tiles) if (lairTileTouchesWater(xy.first, xy.second, owner, water, tileAt)) return true;
+        return false;
+    }
     constexpr int MAX_ENTRIES = 8;          // the record holds 2; the count is a byte, so stay safe
 
     struct Entry { uint16_t value; uint8_t kind; };     // MyCreatureDataObj +0x5DA + 3 * i
@@ -49,10 +76,11 @@ namespace portal_lures_text {
         int32_t owned[256];     // creature type -> the keeper's creatures of that type (CPlayer +6 list)
         int32_t gold;           // CPlayer +0x7E
         int32_t mana;           // CPlayer +0x82
+        bool lairByWater;       // one of the keeper's Lair tiles touches Water (lairNextToWater)
     };
 
     struct Need {               // one thing that is shown as missing
-        uint8_t kind;           // KIND_ROOM, KIND_GOLD, KIND_MANA
+        uint8_t kind;           // KIND_ROOM, KIND_GOLD, KIND_MANA, KIND_LAIR_WATER
         uint8_t room;
         int32_t have, need;     // KIND_ROOM with need 0: the type's lure room (see `lureState`)
         uint8_t lureState;      // LURE_NONE (no such room), LURE_IDLE (rooms weigh 0), LURE_FULL (as many of the type as it lures)
@@ -61,12 +89,14 @@ namespace portal_lures_text {
 
     struct Result {
         uint8_t type = 0;
-        bool entriesHold = false;   // == CPlayer::sub_4DC810
+        bool entriesHold = false;   // == CPlayer::sub_4DC810 (the data's entries)
+        bool waterOk = true;        // the Tentacle's water rule (true for every other type)
         bool lureRoomWorks = false;
         uint8_t lureRoom = 0;
         int needCount = 0;
-        Need needs[MAX_ENTRIES + 1];
-        bool lured() const { return entriesHold && lureRoomWorks; }
+        Need needs[MAX_ENTRIES + 2];
+        bool attracted() const { return entriesHold && waterOk; }      // the patched game's attraction check
+        bool lured() const { return attracted() && lureRoomWorks; }
     };
 
     inline Result evaluate(uint8_t type, const Entry *entries, int count, const Keeper &k) {
@@ -75,6 +105,10 @@ namespace portal_lures_text {
         if (count < 0) count = 0;
         if (count > MAX_ENTRIES) count = MAX_ENTRIES;
         r.entriesHold = true;
+        if (type == TYPE_TENTACLE && !k.lairByWater) {
+            r.waterOk = false;
+            r.needs[r.needCount++] = {KIND_LAIR_WATER, ROOM_LAIR, 0, 0, LURE_NONE};
+        }
         bool lureRoomListed = false;
         for (int i = 0; i < count; ++i) {
             const Entry &e = entries[i];
@@ -123,6 +157,10 @@ namespace portal_lures_text {
 
     inline std::wstring needText(const Need &n, const Names &names) {
         std::wstring s;
+        if (n.kind == KIND_LAIR_WATER) {
+            const wchar_t *rn = names.room[ROOM_LAIR];
+            return std::wstring((rn && *rn) ? rn : L"Lair") + L" next to water (no)";
+        }
         if (n.kind == KIND_GOLD) s = L"Gold";
         else if (n.kind == KIND_MANA) s = L"Mana";
         else {
