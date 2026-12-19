@@ -9,8 +9,22 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures"]   # src/patches/<name>.cpp with patch::<name>::init(),
+PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia"]   # src/patches/<name>.cpp with patch::<name>::init(),
                                                      # called in this order (molynx_creatures opens molynx.log)
+EXTRA_SOURCES = ["encyclopedia_core"]                # src/patches/<name>.cpp with no init()
+
+# Flame's own recompiled GUI layout: (file under src/, anchor, lines put right after the anchor)
+FLAME_EDITS = [
+    ("dk2/gui/game/game_layout.cpp", "#include <dk2/button/button_types.h>\n",
+     ['#include "patches/encyclopedia.h"\n']),
+    ("dk2/gui/game/game_layout.cpp", "    windows.emplace_back(TopPanel_ActiveDescription_layout());\n",
+     ["    windows.emplace_back(patch::encyclopedia::page_layout());\n"]),
+    ("dk2/gui/game/win_esc_options.cpp", "#include \"game_layout.h\"\n",
+     ['#include "patches/encyclopedia.h"\n']),
+    ("dk2/gui/game/win_esc_options.cpp", "    buttons.emplace_back() = {  // Continue Game\n",
+     []),   # anchor check only; the entry goes in front of it, see main()
+]
+ESC_ENTRY = "    buttons.emplace_back() = patch::encyclopedia::esc_menu_button();  // Soles: Encyclopedia of Sacrifices\n"
 
 
 def insert_after(text: str, anchor: str, lines: list[str], path: Path) -> str:
@@ -32,7 +46,7 @@ def main(flame: Path) -> None:
     cmake = src / "CMakeLists.txt"
     text = cmake.read_text()
     text = insert_after(text, "        patches/alternative_resources.cpp\n",
-                        [f"        patches/{name}.cpp\n" for name in PATCHES], cmake)
+                        [f"        patches/{name}.cpp\n" for name in PATCHES + EXTRA_SOURCES], cmake)
     cmake.write_text(text)
     main_cpp = src / "patches" / "flame_main.cpp"
     text = main_cpp.read_text()
@@ -41,6 +55,12 @@ def main(flame: Path) -> None:
     text = insert_after(text, "    patch::screen_resolution::init();\n",
                         [f"    patch::{name}::init();\n" for name in PATCHES], main_cpp)
     main_cpp.write_text(text)
+    for rel, anchor, lines in FLAME_EDITS:
+        path = src / rel
+        text = insert_after(path.read_text(), anchor, lines, path)
+        if rel.endswith("win_esc_options.cpp") and ESC_ENTRY not in text and anchor.endswith("// Continue Game\n"):
+            text = text.replace(anchor, ESC_ENTRY + anchor, 1)
+        path.write_text(text)
     print("applied:", ", ".join(PATCHES))
 
 
