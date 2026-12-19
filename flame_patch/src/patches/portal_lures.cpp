@@ -23,13 +23,20 @@
 //               -> 800 at both, together or not at all: the game's own tooltips hold 1 to 3 lines; the Portal's now
 //               needs more. The box is sized to the text, so every other tooltip looks as before. Without these two
 //               the lures text is kept to MAX_SUFFIX_SMALL characters.
+//   0x004DBE1C  E8 rel32 call CPlayer::sub_4DC810 in sub_4DBD90 (the Portal's slot pass)
+//   0x004DC089  E8 rel32 call CPlayer::sub_4DC810 in Entrance_cpp_4DBF90 (the Portal's candidate pass)
+//               -> attractCheck: the game's answer, and for the Tentacle (type 55) also a Lair tile of the keeper's
+//               own touching Water on one of its four sides. Both sites or neither. Flame f6e2a3d replaces neither
+//               function (Flame.dll exports checked). The tooltip and the page call 0x004DC810 itself, not these sites.
 // Game functions called (their first bytes are checked too):
 //   0x004DC810  CPlayer::sub_4DC810(type)                thiscall, ret 4   every attraction entry holds
 //   0x004DCE70  sub_4DCE70(CRoom *)                      cdecl            a room's lure weight
 //   0x00506400  CCreaturePool::sub_506400(type)          thiscall, ret 4   type is in the pool (CPlayer +0x1109)
 //   0x00553A60  MyMbStringList_idx1091_getMbString(id)   cdecl            a text of Text.str
 //   0x00553B90  MBToUni_convert(src, dst, cap)           cdecl
-//   CWorld vtable +0xB8 type by index, +0xC0 data by type, +0xC4 type count, +0x1D8 map tile, +0x1FC tile valid
+//   0x00517490  CWorld::getGameTick                      thiscall
+//   CWorld vtable +0xB8 type by index, +0xC0 data by type, +0xC4 type count, +0x1D8 map tile, +0x1FC tile valid,
+//   +0x2BC the Water terrain id (CWorld +0x9BAE, from the level's Globals)
 //
 
 #include <Windows.h>
@@ -49,7 +56,8 @@ namespace {
     // ------------------------------------------------------------------ the game (DKII.EXE 1.70)
     constexpr uintptr_t TOOLTIP_CALL = 0x0042E78C, TOOLTIP_TEXT_FN = 0x0042D4A0;
     constexpr uintptr_t ATTRACT_OK_FN = 0x004DC810, ROOM_LURE_FN = 0x004DCE70, POOL_HAS_FN = 0x00506400;
-    constexpr uintptr_t GET_STRING_FN = 0x00553A60, MB_TO_UNI_FN = 0x00553B90;
+    constexpr uintptr_t GET_STRING_FN = 0x00553A60, MB_TO_UNI_FN = 0x00553B90, GAME_TICK_FN = 0x00517490;
+    constexpr uintptr_t ATTRACT_CALLS[2] = {0x004DBE1C, 0x004DC089};
     wchar_t *const g_wcharBuf = (wchar_t *) 0x00740780;
     constexpr size_t WCHAR_BUF_LEN = 512;       // g_wchar_buf is 1024 bytes; MBStr_741120 512 bytes
     constexpr size_t BUF_SAFETY = 16;           // keep clear of the end (the MB copy is 512 bytes as well)
@@ -66,12 +74,13 @@ namespace {
         DPI_PLAYER_TAG = 0x08 /*u16*/, DPI_WORLD = 0x53, DPI_CURSOR_X = 0x1070, DPI_CURSOR_Y = 0x1074,
         DPI_HOVER_KIND = 0x1084, DPI_TOOLTIP_KEY = 0x10BE /*u16, the room branch writes the room's tag*/,
         // map tile
-        TILE_ROOM = 0x02 /*u16 & 0xFFF*/,
+        TILE_ROOM = 0x02 /*u16 & 0xFFF*/, TILE_NEXT = 0x04 /*u8 x, u8 y: the room's next tile, 0,0 = end*/,
+        TILE_TERRAIN = 0x0A /*u8*/,
         // CRoom
         ROOM_TAG = 0x04 /*u16*/, ROOM_NEXT = 0x08 /*u16*/, ROOM_TYPE = 0x18 /*u8*/, ROOM_OWNER = 0x1D /*u16*/,
-        ROOM_TILES = 0xA7 /*u16*/,
+        ROOM_TILES = 0xA7 /*u16*/, ROOM_FIRST_TILE = 0x2D /*u8 x, u8 y*/,
         // CPlayer
-        PLAYER_CREATURES = 0x06 /*u16*/, PLAYER_ROOMS = 0x36 /*u16*/, PLAYER_MONEY = 0x7E, PLAYER_MANA = 0x82, PLAYER_POOL = 0x1109,
+        PLAYER_TAG = 0x04 /*u16*/, PLAYER_CREATURES = 0x06 /*u16*/, PLAYER_ROOMS = 0x36 /*u16*/, PLAYER_MONEY = 0x7E, PLAYER_MANA = 0x82, PLAYER_POOL = 0x1109,
         // CCreature
         CREATURE_NEXT = 0x10 /*u16*/, CREATURE_TYPE = 0x36F /*u8*/,
         // MyCreatureDataObj
@@ -95,6 +104,8 @@ namespace {
     typedef uint8_t *(__thiscall *data_by_type_fn)(void *world, uint32_t type);
     typedef uint8_t *(__thiscall *tile_fn)(void *world, int x, int y);
     typedef int (__thiscall *tile_valid_fn)(void *world, int x, int y);
+    typedef uint8_t (__thiscall *water_id_fn)(void *world);
+    typedef uint32_t (__thiscall *game_tick_fn)(void *world);
 
     template<typename T> T at(const void *base, uint32_t off) { T v; memcpy(&v, (const uint8_t *) base + off, sizeof(T)); return v; }
     void **vtable(void *obj) { return *(void ***) obj; }
@@ -113,11 +124,92 @@ namespace {
 
     std::vector<bool> g_mismatchLogged;
 
+    // ------------------------------------------------------------------ the Tentacle's water rule
+    lt::TileView tileView(void *world, int x, int y) {
+        if (x < 0 || y < 0 || !((tile_valid_fn) vtable(world)[0x1FC / 4])(world, x, y)) return {false, 0, 0, 0};
+        uint8_t *tile = ((tile_fn) vtable(world)[0x1D8 / 4])(world, x, y);
+        if (!tile) return {false, 0, 0, 0};
+        uint16_t tag = at<uint16_t>(tile, TILE_ROOM) & 0xFFF;
+        uint8_t *room = tag ? scene(tag) : nullptr;
+        return {true, tile[TILE_TERRAIN], room ? room[ROOM_TYPE] : (uint8_t) 0, room ? at<uint16_t>(room, ROOM_OWNER) : (uint16_t) 0};
+    }
+
+    // Walks the keeper's Lairs tile by tile (the chain sub_4DCE70 walks: CRoom +0x2D, then MyMapElement +4) and stops at
+    // the first tile touching Water. A few hundred tiles at most; the Portal code asks through the cache below.
+    bool lairNextToWaterNow(uint8_t *player) {
+        void *world = *g_pCWorld;
+        if (!world || !player) return false;
+        uint8_t water = ((water_id_fn) vtable(world)[0x2BC / 4])(world);
+        uint16_t me = at<uint16_t>(player, PLAYER_TAG);
+        auto view = [world](int x, int y) { return tileView(world, x, y); };
+        uint16_t tag = at<uint16_t>(player, PLAYER_ROOMS);
+        for (int guard = 0; tag != 0 && guard < 4096; ++guard) {
+            uint8_t *room = scene(tag);
+            if (!room) break;
+            if (room[ROOM_TYPE] == lt::ROOM_LAIR) {
+                int x = room[ROOM_FIRST_TILE], y = room[ROOM_FIRST_TILE + 1];
+                for (int n = 0; (x || y) && n < 4096; ++n) {
+                    if (lt::lairTileTouchesWater(x, y, me, water, view)) return true;
+                    if (!((tile_valid_fn) vtable(world)[0x1FC / 4])(world, x, y)) break;
+                    uint8_t *tile = ((tile_fn) vtable(world)[0x1D8 / 4])(world, x, y);
+                    if (!tile) break;
+                    x = tile[TILE_NEXT]; y = tile[TILE_NEXT + 1];
+                }
+            }
+            tag = at<uint16_t>(room, ROOM_NEXT);
+        }
+        return false;
+    }
+
+    // The Portal code's answer, cached per keeper. Only the game's simulation (attractCheck) reads or writes it, so
+    // every machine in a multiplayer game sees the same values; the tooltip and the page compute it afresh.
+    // Recomputed when the keeper's Lairs change (tile total or room tags), on a new world or a jump back in time
+    // (a loaded save), and at least every WATER_RECHECK ticks (a bridge built over the water).
+    constexpr uint32_t WATER_RECHECK = 64;
+    struct WaterCache { void *world = nullptr; uint8_t *player = nullptr; uint32_t tick = 0, lairs = 0; bool result = false; };
+    WaterCache g_water[16];
+    uint32_t g_waterChecks = 0, g_waterScans = 0;
+
+    bool lairNextToWaterCached(uint8_t *player) {
+        void *world = *g_pCWorld;
+        if (!world) return false;
+        uint32_t tick = ((game_tick_fn) GAME_TICK_FN)(world);
+        uint32_t lairs = 0;     // the keeper's Lairs in one number: tile counts and tags
+        uint16_t tag = at<uint16_t>(player, PLAYER_ROOMS);
+        for (int guard = 0; tag != 0 && guard < 4096; ++guard) {
+            uint8_t *room = scene(tag);
+            if (!room) break;
+            if (room[ROOM_TYPE] == lt::ROOM_LAIR) lairs = lairs * 31 + tag * 4099u + at<uint16_t>(room, ROOM_TILES) + 1;
+            tag = at<uint16_t>(room, ROOM_NEXT);
+        }
+        ++g_waterChecks;
+        WaterCache *slot = nullptr;
+        for (WaterCache &c : g_water) if (c.player == player) { slot = &c; break; }
+        if (!slot) {
+            slot = &g_water[at<uint16_t>(player, PLAYER_TAG) % 16];
+            slot->world = nullptr;
+        }
+        if (slot->world != world || slot->player != player || slot->lairs != lairs || tick < slot->tick || tick - slot->tick >= WATER_RECHECK) {
+            slot->world = world; slot->player = player; slot->lairs = lairs; slot->tick = tick;
+            slot->result = lairNextToWaterNow(player);
+            ++g_waterScans;
+        }
+        return slot->result;
+    }
+
+    // in place of `call CPlayer::sub_4DC810` (thiscall player, type; ret 4) at the two Portal sites
+    int __fastcall attractCheck(uint8_t *player, void *, uint32_t type) {
+        int ok = ((attract_fn) ATTRACT_OK_FN)(player, type);
+        if (!ok || (uint8_t) type != lt::TYPE_TENTACLE) return ok;
+        return lairNextToWaterCached(player) ? ok : 0;
+    }
+
     // the keeper's rooms, once: tiles and lure weight per room type
     void readKeeper(uint8_t *player, lt::Keeper &k) {
         memset(&k, 0, sizeof(k));
         k.gold = at<int32_t>(player, PLAYER_MONEY);
         k.mana = at<int32_t>(player, PLAYER_MANA);
+        k.lairByWater = lairNextToWaterNow(player);
         uint16_t tag = at<uint16_t>(player, PLAYER_ROOMS);
         for (int guard = 0; tag != 0 && guard < 4096; ++guard) {
             uint8_t *room = scene(tag);
@@ -255,7 +347,33 @@ namespace {
         return {0xE8, (uint8_t) rel, (uint8_t) (rel >> 8), (uint8_t) (rel >> 16), (uint8_t) (rel >> 24)};
     }
 
+    // the Tentacle's water rule: both Portal calls of CPlayer::sub_4DC810, or neither
+    void patchWaterRule() {
+        bool ok = same(ATTRACT_OK_FN, {0x53, 0x8B, 0x54, 0x24, 0x08, 0x55, 0x56, 0x57, 0x8B, 0xF9}, "CPlayer::sub_4DC810");
+        ok &= same(GAME_TICK_FN, {0x8B, 0x41, 0x04, 0x8B, 0x40, 0x04, 0xC3}, "CWorld::getGameTick");
+        for (uintptr_t site : ATTRACT_CALLS) {
+            std::vector<uint8_t> was = callTo(site, ATTRACT_OK_FN);
+            if (memcmp((void *) site, was.data(), was.size()) != 0) {
+                mc::log("NOT patched (portal lures): the attraction call at %08X differs from the game's 1.70 bytes", (unsigned) site);
+                ok = false;
+            }
+        }
+        if (!ok) { mc::log("portal lures: Tentacle water rule NOT patched (the Tentacle comes on Lair 25 + Temple 25 alone)"); return; }
+        if (!write(ATTRACT_CALLS[0], callTo(ATTRACT_CALLS[0], (uintptr_t) &attractCheck))) {
+            mc::log("portal lures: Tentacle water rule NOT patched (VirtualProtect failed)");
+            return;
+        }
+        if (!write(ATTRACT_CALLS[1], callTo(ATTRACT_CALLS[1], (uintptr_t) &attractCheck))) {
+            write(ATTRACT_CALLS[0], callTo(ATTRACT_CALLS[0], ATTRACT_OK_FN));
+            mc::log("portal lures: Tentacle water rule NOT patched (VirtualProtect failed; first site put back)");
+            return;
+        }
+        mc::log("portal lures: Tentacle water rule patched (%08X, %08X): type %u also needs a Lair tile beside Water",
+                (unsigned) ATTRACT_CALLS[0], (unsigned) ATTRACT_CALLS[1], (unsigned) lt::TYPE_TENTACLE);
+    }
+
     void patchGame() {
+        patchWaterRule();
         bool ok = true;
         ok &= same(TOOLTIP_TEXT_FN, {0x53, 0x55, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x86, 0x84, 0x10, 0x00, 0x00}, "CDefaultPlayerInterface::sub_42D4A0");
         ok &= same(ATTRACT_OK_FN, {0x53, 0x8B, 0x54, 0x24, 0x08, 0x55, 0x56, 0x57, 0x8B, 0xF9}, "CPlayer::sub_4DC810");

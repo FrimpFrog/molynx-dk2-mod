@@ -11,6 +11,10 @@ for m in re.finditer(r'same\((\w+), \{([^}]*)\}, "([^"]+)"\)', src):
 call_at, call_to = consts['TOOLTIP_CALL'], consts['TOOLTIP_TEXT_FN']
 rel = (call_to - (call_at + 5)) & 0xFFFFFFFF
 checks.append((call_at, b'\xE8' + rel.to_bytes(4, 'little'), 'tooltip call E8 -> sub_42D4A0'))
+am = re.search(r'ATTRACT_CALLS\[2\] = \{0x([0-9A-F]+), 0x([0-9A-F]+)\}', src)
+for site in (int(am.group(1), 16), int(am.group(2), 16)):
+    r2 = (consts['ATTRACT_OK_FN'] - (site + 5)) & 0xFFFFFFFF
+    checks.append((site, b'\xE8' + r2.to_bytes(4, 'little'), 'attraction call E8 -> sub_4DC810'))
 hm = re.search(r'VIEW_HEIGHT_MAKE = 0x([0-9A-F]+), VIEW_HEIGHT_LAYOUT = 0x([0-9A-F]+)', src)
 game_h = int(re.search(r'VIEW_HEIGHT_GAME = (\d+)', src).group(1))
 for addr, disp, what in ((int(hm.group(1), 16), 0x30, 'tooltip view height (made)'), (int(hm.group(2), 16), 0x40, 'tooltip height (layout)')):

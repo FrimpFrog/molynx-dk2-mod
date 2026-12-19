@@ -1,6 +1,7 @@
 // Runs portal_lures_text.h (the very header the game build uses) on cases from stdin; see emulate_check.py.
 // A case: type n [value kind]*n gold mana nt [room tiles]*nt nl [room lure]*nl no [type owned]*no
-// Prints: entriesHold lured needCount
+// ... water (0/1: a Lair tile beside Water)
+// Prints: entriesHold attracted lured needCount
 #include <cstdio>
 #include <cstring>
 #include "patches/portal_lures_text.h"
@@ -16,8 +17,9 @@ int main() {
         scanf("%d", &c); while (c--) { scanf("%d %d", &a, &b); kp.tiles[a] += b; }
         scanf("%d", &c); while (c--) { scanf("%d %d", &a, &b); kp.lure[a] += b; }
         scanf("%d", &c); while (c--) { scanf("%d %d", &a, &b); kp.owned[a] += b; }
+        int w = 0; scanf("%d", &w); kp.lairByWater = w != 0;
         lt::Result r = lt::evaluate((uint8_t) type, e, n, kp);
-        printf("%d %d %d\n", r.entriesHold ? 1 : 0, r.lured() ? 1 : 0, r.needCount);
+        printf("%d %d %d %d\n", r.entriesHold ? 1 : 0, r.attracted() ? 1 : 0, r.lured() ? 1 : 0, r.needCount);
     }
     return 0;
 }
