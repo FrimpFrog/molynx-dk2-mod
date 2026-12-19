@@ -136,22 +136,25 @@ namespace {
         }
     }
 
-    // the suffix for this keeper's Portal tooltip; `room` = characters left
-    std::wstring luresText(uint8_t *player, size_t room) {
-        void *world = *g_pCWorld;
-        if (!world) return std::wstring();
+    // Every creature type that can come through a Portal on this level, judged for this keeper: the one copy of
+    // the rules that both the Portal tooltip and the Portal Lures page use. Names point into `store`.
+    struct Judged {
         lt::Keeper keeper;
-        readKeeper(player, keeper);
-
-        static lt::Names names;                 // pointers into the strings below, rebuilt every call
-        std::vector<std::wstring> creatureNames(256), roomNames(256);
-        memset(&names, 0, sizeof(names));
-        for (uint32_t r = 1; r < sizeof(ROOM_NAME_IDS) / sizeof(ROOM_NAME_IDS[0]); ++r) {
-            roomNames[r] = gameText(ROOM_NAME_IDS[r]);
-            names.room[r] = roomNames[r].c_str();
-        }
-
         std::vector<lt::Result> results;
+        lt::Names names;
+        std::vector<std::wstring> store;    // creature names at [type], room names at [256 + room]
+    };
+    bool judge(uint8_t *player, Judged &j) {
+        void *world = *g_pCWorld;
+        if (!world || !player) return false;
+        readKeeper(player, j.keeper);
+        j.results.clear();
+        j.store.assign(512, std::wstring());
+        memset(&j.names, 0, sizeof(j.names));
+        for (uint32_t r = 1; r < sizeof(ROOM_NAME_IDS) / sizeof(ROOM_NAME_IDS[0]); ++r) {
+            j.store[256 + r] = gameText(ROOM_NAME_IDS[r]);
+            j.names.room[r] = j.store[256 + r].c_str();
+        }
         uint32_t count = ((count_fn) vtable(world)[0xC4 / 4])(world);
         if (count > 255) count = 255;
         if (g_mismatchLogged.size() < 256) g_mismatchLogged.assign(256, false);
@@ -170,7 +173,7 @@ namespace {
                 entries[e].value = at<uint16_t>(data, DATA_ENTRIES + 3 * e);
                 entries[e].kind = data[DATA_ENTRIES + 3 * e + 2];
             }
-            lt::Result r = lt::evaluate(type, entries, n, keeper);
+            lt::Result r = lt::evaluate(type, entries, n, j.keeper);
             bool game = ((attract_fn) ATTRACT_OK_FN)(player, type) != 0;   // the game's own verdict wins
             if (game != r.entriesHold) {
                 if (!g_mismatchLogged[type]) {
@@ -181,15 +184,22 @@ namespace {
                 r.entriesHold = game;
                 if (game) {     // keep only the "working room" need
                     int kept = 0;
-                    for (int j = 0; j < r.needCount; ++j) if (r.needs[j].need == 0) r.needs[kept++] = r.needs[j];
+                    for (int k = 0; k < r.needCount; ++k) if (r.needs[k].need == 0) r.needs[kept++] = r.needs[k];
                     r.needCount = kept;
                 }
             }
-            creatureNames[type] = gameText(at<uint16_t>(data, DATA_NAME_ID));
-            names.creature[type] = creatureNames[type].c_str();
-            results.push_back(r);
+            j.store[type] = gameText(at<uint16_t>(data, DATA_NAME_ID));
+            j.names.creature[type] = j.store[type].c_str();
+            j.results.push_back(r);
         }
-        return lt::tooltipSuffix(results.data(), (int) results.size(), names, room);
+        return true;
+    }
+
+    // the suffix for this keeper's Portal tooltip; `room` = characters left
+    std::wstring luresText(uint8_t *player, size_t room) {
+        static Judged j;
+        if (!judge(player, j)) return std::wstring();
+        return lt::tooltipSuffix(j.results.data(), (int) j.results.size(), j.names, room);
     }
 
     // in place of `call CDefaultPlayerInterface::sub_42D4A0` (thiscall, no stack args)
@@ -282,4 +292,13 @@ namespace {
 
 namespace patch::portal_lures {
     void init() { patchGame(); }
+
+    // the Portal Lures page for the keeper at this machine (CDefaultPlayerInterface_instance 0x006CEA10, +8 player tag)
+    std::vector<portal_lures_text::PageLine> pageForLocalKeeper() {
+        static Judged j;
+        uint8_t *dpi = (uint8_t *) 0x006CEA10;
+        uint8_t *me = scene(at<uint16_t>(dpi, DPI_PLAYER_TAG));
+        if (!judge(me, j)) return {};
+        return lt::pageLines(j.results.data(), (int) j.results.size(), j.names, j.keeper.tiles[ROOM_PORTAL] > 0);
+    }
 }

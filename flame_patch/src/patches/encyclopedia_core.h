@@ -46,12 +46,12 @@ namespace soles_ency {
     // table order inside a group. Returns how many were written (<= max). Bad records are skipped.
     int build(const Sacrifice *table, int count, Entry *out, int max);
 
-    // Page layout: `rowsPerColumn` x 2 columns per page; a group starts with a title (two rows: the title is
+    // Page layout: `rowsPerColumn` x `columns` (1 or 2) per page; a group starts with a title (two rows: the title is
     // printed in a bigger font), groups are separated by one empty row; a title is always followed by an entry
     // in the same column.
     struct Row { int entry; int group; };       // entry -1: group title (group) or empty row (group -1)
     constexpr int MAX_ROWS = MAX_SACRIFICES + 8 * G_COUNT;
-    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages);
+    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages, int columns = 2);
 
     // name lookups (from encyclopedia_names.inc); never null
     const char *creatureName(int id);

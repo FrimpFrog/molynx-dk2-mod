@@ -96,7 +96,7 @@ namespace {
         return n;
     }
 
-    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages) {
+    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages, int columns) {
         int r = 0;
         auto push = [&](int entry, int group) { if (r < maxRows) rows[r++] = {entry, group}; };
         for (int i = 0; i < n; i++) {
@@ -109,7 +109,7 @@ namespace {
             push(i, entries[i].group);
         }
         if (pages) {
-            int perPage = 2 * rowsPerColumn;
+            int perPage = (columns == 1 ? 1 : 2) * rowsPerColumn;
             *pages = r ? (r + perPage - 1) / perPage : 1;
         }
         return r;

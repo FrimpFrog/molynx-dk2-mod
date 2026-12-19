@@ -122,6 +122,28 @@ int main() {
         if (x.size() > room) { CHECK(x.size() <= room); break; }
         if (!x.empty() && x.find(L"...") == std::wstring::npos && x.back() != L'.') { CHECK(false); break; }
     }
+    // the Portal Lures page (book button): same results, one line per creature, two groups
+    {
+        lt::Names n = names();
+        lt::Entry dragon2[] = {room(LAIR, 25), room(HATCHERY, 25)};
+        K k; k.has(LAIR, 12, 3).has(CASINO, 25, 4).has(TREASURY, 25, 8).has(3, 9, 0);
+        std::vector<lt::Result> rs = {lt::evaluate(54, krefft, 2, k), lt::evaluate(51, dragon2, 2, k), lt::evaluate(55, tentacle, 2, k)};
+        auto lines = lt::pageLines(rs.data(), (int) rs.size(), n, true);
+        CHECK(lines.size() == 3);
+        CHECK(lines[0].group == 0 && lines[0].text == L"Krefft");
+        CHECK(lines[1].group == 1 && lines[1].text == L"Dragon: Lair 12/25, Hatchery 0/25");
+        CHECK(lines[2].group == 1 && lines[2].text == L"Tentacle: Lair 12/25, Temple 0/25");
+        // the page and the tooltip agree on who is lured
+        std::wstring tip = lt::tooltipSuffix(rs.data(), (int) rs.size(), n, 500);
+        CHECK(tip.find(L"lure: Krefft.") != std::wstring::npos && tip.find(L"Dragon (Lair 12/25, Hatchery 0/25)") != std::wstring::npos);
+        auto none = lt::pageLines(rs.data() + 1, 2, n, false);   // no Portal, nothing lured
+        CHECK(none.size() == 4 && none[0].group == 0 && none[0].text.find(L"No Portal yet") != std::wstring::npos && none[1].text == L"Nothing yet");
+        auto empty = lt::pageLines(nullptr, 0, n, true);
+        CHECK(empty.size() == 1 && empty[0].text.find(L"No creatures can answer") == 0);
+        // groups come in order (the page layout needs it)
+        bool ordered = true; for (size_t i = 1; i < lines.size(); ++i) ordered &= lines[i].group >= lines[i - 1].group;
+        CHECK(ordered);
+    }
     printf("%d random tooltips stayed within their room\n", lengthChecks);
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

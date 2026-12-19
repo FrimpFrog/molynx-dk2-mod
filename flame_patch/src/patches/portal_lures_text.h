@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace portal_lures_text {
 
@@ -186,6 +187,33 @@ namespace portal_lures_text {
         }
         withMissing += L".";
         return withMissing;
+    }
+
+    // The Portal Lures page (the book button in the tab row): one line per creature, in two groups.
+    //   group 0 "Your rooms lure": the lured creatures by name; "Nothing yet" when none is.
+    //   group 1 "Not yet": "Dragon: Lair 12/25, Hatchery 0/25" for each creature that is not lured.
+    // With no Portal, group 0 starts with a line saying so (the rules still apply once one is claimed).
+    // With no creature able to come through a Portal on this level, group 0 holds one line saying so.
+    // The same evaluate() results as the tooltip; only the wording differs.
+    struct PageLine { uint8_t group; std::wstring text; };
+    inline std::vector<PageLine> pageLines(const Result *results, int n, const Names &names, bool hasPortal) {
+        std::vector<PageLine> out;
+        if (!hasPortal) out.push_back({0, L"No Portal yet: claim one to call these creatures."});
+        if (n <= 0) { out.push_back({0, L"No creatures can answer a Portal in this realm."}); return out; }
+        int lured = 0;
+        for (int i = 0; i < n; ++i) if (results[i].lured()) { out.push_back({0, creatureName(results[i].type, names)}); ++lured; }
+        if (lured == 0) out.push_back({0, L"Nothing yet"});
+        for (int i = 0; i < n; ++i) {
+            const Result &r = results[i];
+            if (r.lured()) continue;
+            std::wstring line = creatureName(r.type, names);
+            if (r.needCount > 0) {
+                line += L": ";
+                for (int j = 0; j < r.needCount; ++j) line += (j ? L", " : L"") + needText(r.needs[j], names);
+            }
+            out.push_back({1, line});
+        }
+        return out;
     }
 }
 
