@@ -4,14 +4,17 @@
 //
 // What the player sees
 //   - A book button in the control panel's tab row, right after the Workshop (hammer) tab, the same size (128 x 128)
-//     and frame as the tabs. Its art is GUI\Tabs\Messages\mt-sacrifice-00/01/02 (MoreCreatures EngineTextures), made
-//     from the game's own riveted "throw book" icon. The panel-size arrows and the Objective / Player Info / event
-//     message group move one tab to the right. A click pauses like Esc does and opens the Encyclopedia.
-//   - "Encyclopedia of Sacrifices" in the Esc menu (right column, under Restart Level) opens it too.
-//   - The Encyclopedia (window 54, the Esc menu's frame): EVERY Temple recipe of this level, always shown in full,
-//     read live from the world (CWorld::sacrifices, the table the Temple itself uses). Two columns, 17 rows each,
-//     paged. Groups: New Creatures (mod), Creatures, Imp Offerings (crates), Secret Offerings.
-//   - Buttons: Previous / Next page, Continue Game (closes the menu), Back (to the Esc menu).
+//     and frame as the tabs, with the tooltip "Portal Lures" (if the mod's Text.str has it). Its art is
+//     GUI\Tabs\Messages\mt-sacrifice-00/01/02 (MoreCreatures EngineTextures), made from the game's own riveted
+//     "throw book" icon. The panel-size arrows and the Objective / Player Info / event-message group move one tab
+//     right. A click pauses like Esc does and opens the PORTAL LURES page: "Your rooms lure:" (the creatures that can
+//     come now) and "Not yet:" ("Dragon: Lair 12/25, Hatchery 0/25"), for every creature that can come through a
+//     Portal on this level, from the same rules as the Portal tooltip (patch::portal_lures::pageForLocalKeeper).
+//   - "Encyclopedia of Sacrifices" in the Esc menu (right column, under Restart Level) opens the ENCYCLOPEDIA page:
+//     EVERY Temple recipe of this level, always shown in full, read live from the world (CWorld::sacrifices, the
+//     table the Temple itself uses). Groups: New Creatures (mod), Creatures, Imp Offerings (crates), Secret Offerings.
+//   - Both pages: window 54 (the Esc menu's frame), two columns of 17 rows, paged; Previous / Next page,
+//     Continue Game (closes the menu), Back (to the Esc menu).
 //
 // GUI: window 54 and the Esc menu entry are laid into Flame's own recompiled layout (game_layout(),
 // win_esc_options.cpp) by apply.py. The book button is added to the tab row's button list (ActivePanel_PanelTabs_layout())
@@ -35,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 #include <dk2/gui/ButtonCfg.h>
 #include <dk2/gui/WindowCfg.h>
@@ -49,6 +53,7 @@
 #include "patches/encyclopedia.h"
 #include "patches/encyclopedia_core.h"
 #include "patches/molynx_creatures.h"
+#include "patches/portal_lures.h"
 
 namespace {
     using namespace soles_ency;
@@ -58,8 +63,26 @@ namespace {
     // tests/verify_hooks.py checks them against the game's code)
 
     constexpr int ESC_FIRST = 22, ESC_LAST = 35;        // the windows toggleMenu (0x00428710) hides
-    constexpr int RPC = 17, ROW_H = 52, TOP = 100, COL_W = 1220;
-    constexpr int COL_X[2] = {60, 1320};
+    constexpr int RPC = 17, ROW_H = 52, TOP = 100, COL_W = 1220, PAGE_H = 910;   // rows: TOP .. the page buttons at 1010
+
+    // Rows per column for this screen. The game picks font sizes by screen width (0x00553690, from
+    // loadFontByScreenWidth 0x005534D0): FontObj_2 = 14 +4 at exactly 1024 wide, +2 at 800, -2 at 512, +0 otherwise.
+    // Its line height is about 1.8 x the size (FONT_INGAME14 25 px, 18 32 px, 22 38 px). 17 rows of 52 suit 1920x1080
+    // (29 px rows, 25 px lines); at 1024x768 the 32 px lines need 12 rows of 30 px.
+    int g_rpc = RPC, g_rowH = ROW_H, g_cols = 2;   // below 1280 wide one wide column per page
+    void fitRows(const dk2::CDefaultPlayerInterface *d) {
+        int w = (int) d->cgui_manager.width, h = (int) d->cgui_manager.height;
+        if (w <= 0 || h <= 0) return;
+        int size = 14 + (w == 1024 ? 4 : w == 800 ? 2 : w == 512 ? -2 : 0);
+        int linePx = (size * 18 + 9) / 10;
+        int rpc = (PAGE_H * h / 1920) / (linePx > 0 ? linePx : 1);
+        if (rpc > RPC) rpc = RPC;
+        if (rpc < 6) rpc = 6;
+        g_rpc = rpc;
+        g_rowH = rpc == RPC ? ROW_H : PAGE_H / rpc;
+        g_cols = w >= 1280 ? 2 : 1;
+    }
+    constexpr int COL_X[2] = {40, 1300};   // text at +40: columns 80..1340 and 1340..2560
 
     int g_page = 0;
     Entry g_entries[MAX_SACRIFICES];
@@ -69,6 +92,12 @@ namespace {
     uint8_t g_mb[MAX_SACRIFICES][TEXT_MAX * 2];
     const void *g_builtWorld = nullptr;
     int g_builtCount = -1;
+
+    // Window 54 shows one of two pages, with the same layout, fonts and per-frame cost:
+    //   PAGE_ENCYCLOPEDIA (Esc menu entry): every Temple recipe;  PAGE_LURES (the book in the tab row): Portal Lures.
+    enum Page { PAGE_ENCYCLOPEDIA, PAGE_LURES };
+    Page g_mode = PAGE_ENCYCLOPEDIA;
+    const char *const LURE_GROUPS[2] = {"Your rooms lure:", "Not yet:"};
 
     // ------------------------------------------------------------------ text
     void toMb(const char *ascii, uint8_t *mb, int size) {
@@ -96,7 +125,7 @@ namespace {
     enum { PLAIN = 0, CLEAR = 1, UPLOAD = 2 };
     int print(dk2::CButton *btn, dk2::CDefaultPlayerInterface *d, int dx, int dy, uint8_t *mb, dk2::FontObj &font, uint8_t bright, int flags = PLAIN) {
         dk2::AABB at = *(dk2::AABB *) &btn->pos;
-        dk2::AABB v{at.minX + dx, at.minY + dy, at.minX + dx + COL_W, at.minY + dy + ROW_H};
+        dk2::AABB v{at.minX + dx, at.minY + dy, at.minX + dx + COL_W, at.minY + dy + g_rowH};
         dk2::AABB tmp;
         dk2::AABB s = *d->cgui_manager.scaleAabb_2560_1920(&tmp, &v);
         dk2::Bgraf color{bright, bright, bright, 0, 0};
@@ -104,7 +133,35 @@ namespace {
     }
 
     // ------------------------------------------------------------------ data
+    void toMbW(const wchar_t *wide, uint8_t *mb, int size) {
+        wchar_t w[TEXT_MAX * 2];
+        wcsncpy(w, wide, TEXT_MAX * 2 - 1);
+        w[TEXT_MAX * 2 - 1] = 0;
+        dk2::UniToMb_convert(w, mb, size);
+    }
+
+    // Portal Lures: judged once when the page opens (the game is paused under the menu, so nothing changes)
+    void rebuildLures() {
+        std::vector<portal_lures_text::PageLine> lines = patch::portal_lures::pageForLocalKeeper();
+        g_n = 0;
+        for (const auto &l : lines) {
+            if (g_n >= MAX_SACRIFICES) break;
+            Entry &e = g_entries[g_n];
+            e.group = l.group;
+            size_t k = 0;
+            for (; k < l.text.size() && k < (size_t) TEXT_MAX - 1; k++) e.text[k] = l.text[k] < 128 ? (char) l.text[k] : '?';
+            e.text[k] = 0;
+            toMbW(l.text.c_str(), g_mb[g_n], sizeof(g_mb[g_n]));
+            g_n++;
+        }
+        g_rowCount = layout(g_entries, g_n, g_rows, MAX_ROWS, g_rpc, &g_pages, g_cols);
+        g_page = 0;
+        g_builtWorld = nullptr;   // the Encyclopedia rebuilds itself next time it opens
+        g_builtCount = -1;
+    }
+
     void rebuild(bool force) {
+        if (g_mode != PAGE_ENCYCLOPEDIA) return;
         dk2::CWorld *w = dk2::g_pWorld;
         int count = w ? (int) w->numberOfSacrificeCombinations : 0;
         if (count > MAX_SACRIFICES) count = MAX_SACRIFICES;
@@ -112,7 +169,7 @@ namespace {
         g_builtWorld = w; g_builtCount = count;
         g_n = w ? build(reinterpret_cast<const Sacrifice *>(w->sacrifices), count, g_entries, MAX_SACRIFICES) : 0;
         for (int i = 0; i < g_n; i++) toMb(g_entries[i].text, g_mb[i], sizeof(g_mb[i]));
-        g_rowCount = layout(g_entries, g_n, g_rows, MAX_ROWS, RPC, &g_pages);
+        g_rowCount = layout(g_entries, g_n, g_rows, MAX_ROWS, g_rpc, &g_pages, g_cols);
         if (g_page >= g_pages) g_page = g_pages - 1;
         if (g_page < 0) g_page = 0;
     }
@@ -126,7 +183,9 @@ namespace {
     }
 
     // ------------------------------------------------------------------ click handlers (game convention)
-    void __cdecl onOpenFromEsc(uint32_t, uint32_t, dk2::CDefaultPlayerInterface *) {   // the menu then shows window 54
+    void __cdecl onOpenFromEsc(uint32_t, uint32_t, dk2::CDefaultPlayerInterface *d) {   // the menu then shows window 54
+        g_mode = PAGE_ENCYCLOPEDIA;
+        if (d) fitRows(d);
         g_page = 0;
         rebuild(true);
     }
@@ -135,8 +194,9 @@ namespace {
         if (!d || d->inMenu) return;
         dk2::CButton_handleLeftClick_428710_toggleMenu(0, 0, d);   // as Esc: pause, show the menu
         if (!d->inMenu) return;                                    // the game refused the menu
-        g_page = 0;
-        rebuild(true);
+        g_mode = PAGE_LURES;
+        fitRows(d);
+        rebuildLures();
         openPage(d);
     }
 
@@ -155,7 +215,8 @@ namespace {
         // only one menu page at a time: the Esc menu windows (22..35) are not drawn under the Encyclopedia
         for (int id = ESC_FIRST; id <= ESC_LAST; id++)
             if (dk2::CWindow *w = window(d, id)) if (w->f44_isCurrent) w->f44_isCurrent = 0;
-        return print(btn, d, 0, 0, mbOf(c_title, "Encyclopedia of Sacrifices"), dk2::FontObj_1_instance, 255, CLEAR);
+        const char *title = g_mode == PAGE_LURES ? "Portal Lures" : "Encyclopedia of Sacrifices";
+        return print(btn, d, 0, 0, mbOf(c_title, title), dk2::FontObj_1_instance, 255, CLEAR);
     }
 
     // the page (also closes the window when the menu was closed some other way, e.g. by Esc)
@@ -166,16 +227,23 @@ namespace {
         }
         if (btn->f5D_isVisible != 1) return 0;
         rebuild(false);
-        if (g_n == 0) return print(btn, d, COL_X[0], 0, mbOf(c_empty, "There are no sacrifices in this realm."), dk2::FontObj_2_instance, 220);
-        int first = g_page * 2 * RPC;
-        for (int r = first; r < g_rowCount && r < first + 2 * RPC; r++) {
+        if (g_n == 0) return print(btn, d, COL_X[0], 0, mbOf(c_empty, g_mode == PAGE_LURES ? "There is no realm to read." : "There are no sacrifices in this realm."), dk2::FontObj_2_instance, 220);
+        int before = g_rpc * 10 + g_cols;
+        fitRows(d);
+        if (g_rpc * 10 + g_cols != before) {   // the screen changed: lay the same lines out again
+            g_rowCount = layout(g_entries, g_n, g_rows, MAX_ROWS, g_rpc, &g_pages, g_cols);
+            if (g_page >= g_pages) g_page = g_pages - 1;
+        }
+        int first = g_page * g_cols * g_rpc;
+        for (int r = first; r < g_rowCount && r < first + g_cols * g_rpc; r++) {
             const Row &row = g_rows[r];
-            int col = (r - first) / RPC, line = (r - first) % RPC;
-            int x = COL_X[col], y = line * ROW_H;
+            int col = (r - first) / g_rpc, line = (r - first) % g_rpc;
+            int x = COL_X[col], y = line * g_rowH;
             if (row.entry >= 0)
                 print(btn, d, x + 40, y, g_mb[row.entry], dk2::FontObj_2_instance, 230);
             else if (row.group >= 0)
-                print(btn, d, x, y, mbOf(c_group[row.group], groupTitle(row.group)), dk2::FontObj_1_instance, 255);
+                print(btn, d, x, y, mbOf(c_group[row.group], g_mode == PAGE_LURES && row.group < 2 ? LURE_GROUPS[row.group] : groupTitle(row.group)),
+                      dk2::FontObj_1_instance, 255);
         }
         return 1;
     }
@@ -304,6 +372,20 @@ namespace {
     //   the row is drawn by the tab window's own callback (0x00418EE0) from the tab window's origin to x2080, so it
     //   is unchanged.
     constexpr int BOOK_STEP = 136;   // one tab: 128 wide + 8 gap
+
+    // The book's tooltip: a button's tooltip is Text.str string f30 (title) and f30 + 1 (description), as the tabs'
+    // 2153/2154 "Creatures" / "Display Creature Panel ...". The mod's Text.str gets two strings at its end (3305, 3306 in
+    // the 2026-12-19 file). Used only if the game really has that title there (lookup 0x0062D960 is bounded).
+    constexpr uint32_t BOOK_TOOLTIP_ID = 3305;
+    uint32_t bookTooltipId() {
+        uint8_t want[64];
+        toMb("Portal Lures", want, sizeof(want));
+        const uint8_t *have = dk2::MyMbStringList_idx1091_getMbString(BOOK_TOOLTIP_ID);
+        bool ok = have && std::strcmp((const char *) have, (const char *) want) == 0
+                  && dk2::MyMbStringList_idx1091_getMbString(BOOK_TOOLTIP_ID + 1);
+        mc::log("encyclopedia: book tooltip %s (Text.str %u)", ok ? "found" : "not in this Text.str, none shown", (unsigned) BOOK_TOOLTIP_ID);
+        return ok ? BOOK_TOOLTIP_ID : 0;
+    }
     void addPanelButton() {
         if (!g_iconsOk) return;
         dk2::WindowCfg *tabs = ActivePanel_PanelTabs_layout();
@@ -322,14 +404,14 @@ namespace {
         dk2::ButtonCfg mine = src[3];                       // the Workshop tab's kind, size (128 x 128), sound and placement flags
         mine.idx = 720;
         mine.f5 = 0;
-        mine.leftClickHandler = (void *) onOpenFromPanel;
+        mine.leftClickHandler = (void *) onOpenFromPanel;   // Portal Lures
         mine.rightClickHandler = NULL;
         mine._nextWindowIdOnClick = 0;
         mine.f12 = 0;
         mine.clickHandler_arg1 = 0;
         mine.clickHandler_arg2 = 0;
         mine.x = (int16_t) (4 * BOOK_STEP);
-        mine.f30 = 0;                                       // no tooltip string (Text.str has none for it)
+        mine.f30 = bookTooltipId();                         // "Portal Lures" + next string as its description, or none
         mine.tickFun = NULL;                                // not a tab: no tab-selection tick
         mine.renderFun = (void *) dk2::CButton_render_4129E0;   // the game's icon button renderer, 3 states
         mine.btn_arg1 = ICON_FIRST_NEW;                     // mt-sacrifice-00 (+1, +2: mouse over, pressed)
@@ -342,7 +424,7 @@ namespace {
         tabs->w = tabs->width = (uint16_t) (tabs->w + BOOK_STEP);
         msgs->x = (uint16_t) (msgs->x + BOOK_STEP);
         msgs->w = msgs->width = (uint16_t) (msgs->w - BOOK_STEP);
-        mc::log("encyclopedia: book button added to the tab row after Workshop (tab row 808 wide, messages window x1248, 812 wide)");
+        mc::log("encyclopedia: Portal Lures book added to the tab row after Workshop (tab row 808 wide, messages window x1248, 812 wide)");
     }
 }
 
@@ -353,7 +435,7 @@ namespace patch::encyclopedia {
         if (!g_pageButtons.empty()) return &g_pageWin;
         // title, page text, page buttons, page number
         g_pageButtons.emplace_back() = custom(20, 0, 2520, 72, NULL, 0, (void *) renderTitle);
-        g_pageButtons.emplace_back() = custom(0, TOP, 2560, RPC * ROW_H, NULL, 0, (void *) renderPage);
+        g_pageButtons.emplace_back() = custom(0, TOP, 2560, PAGE_H, NULL, 0, (void *) renderPage);
         g_pageButtons.emplace_back() = custom(COL_X[0] + 40, 1010, 560, 72, (void *) onPage, 0, (void *) renderPageButton);
         g_pageButtons.emplace_back() = custom(1100, 1010, 420, 72, NULL, 0, (void *) renderPageNumber);
         g_pageButtons.emplace_back() = custom(COL_X[1] + 640, 1010, 560, 72, (void *) onPage, 1, (void *) renderPageButton);
@@ -387,7 +469,7 @@ namespace patch::encyclopedia {
     void init() {
         g_iconsOk = patchIconTable();
         mc::log("encyclopedia: window %d; panel icons %s", GWID_ENCYCLOPEDIA,
-                g_iconsOk ? "277 -> 280 (4/4 patched), book button goes after the Workshop tab"
+                g_iconsOk ? "277 -> 280 (4/4 patched), Portal Lures book goes after the Workshop tab"
                           : "NOT patched: no panel button, the Esc menu entry still opens it");
     }
 }
