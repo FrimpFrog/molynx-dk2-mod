@@ -330,9 +330,9 @@ int __cdecl patch::map_page::rows_multi(dk2::CButton *btn, dk2::CFrontEndCompone
 
 int __cdecl patch::map_page::header(dk2::CButton *btn, dk2::CFrontEndComponent *front) {
     Scaling s;
-    dk2::FontObj *small = &dk2::g_FontObj2_instance, *font = scaling(front, s) ? fontFor(small, s.sy < s.sx ? s.sy : s.sx) : small;
-    if (font == small) { gameHeader(small, btn, front); return 1; }
-    Recolor color(font, small);
+    dk2::FontObj *listFont = &dk2::g_FontObj2_instance, *font = scaling(front, s) ? fontFor(listFont, s.sy < s.sx ? s.sy : s.sx) : listFont;
+    if (font == listFont) { gameHeader(listFont, btn, front); return 1; }
+    Recolor color(font, listFont);
     gameHeader(font, btn, front);
     return 1;
 }

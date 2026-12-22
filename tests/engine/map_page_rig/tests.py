@@ -5,7 +5,7 @@ def ck(ok,*m):
     global bad
     if not ok: bad+=1; print('  WRONG',*m)
 for page in ('skirmish','multi'):
-  for W,H in ((640,480),(1440,1080),(2880,2160)):
+  for W,H in ((640,480),(800,600),(1440,1080),(2880,2160)):
     r=Rig(W,H,True,page); L,S=r.B['list'],r.B['slider']; box=r.screen(L); sb=r.screen(S)
     r.mouse(5,5); log=list(r.frame())
     ck(r.r(S+0x88)==len(MAPS)-8,'scroll limit',r.r(S+0x88))
