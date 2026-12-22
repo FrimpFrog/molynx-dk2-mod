@@ -28,6 +28,7 @@ FLAME_EDITS = [
     ("dk2/CWorld.cpp", "        if (v55_bool) {\n",
      ["            if (v68_leaderCreature == nullptr) return;  // Soles: the party spawned no one\n"]),
 ]
+BRIEFING = "dk2/gui/main/single_player/win_mission_briefing.cpp"
 # (file under src/, text, its replacement), each found exactly once
 FLAME_REPLACE = [
     ("dk2/gui/main/win_main.cpp", '#include "main_layout.h"\n', '#include "main_layout.h"\n#include "patches/menu_logo.h"\n'),
@@ -43,6 +44,12 @@ FLAME_REPLACE = [
     (f, "NULL, dk2::CButton_render_5322F0, 0x00000000, 1544,", "NULL, (void *) patch::map_page::header, 0x00000000, 1544,"),
     (f, "NULL, dk2::CButton_render_5322F0, 0x00000000, 194,", "NULL, (void *) patch::map_page::header, 0x00000000, 194,"),
     (f, "NULL, dk2::CButton_render_5322F0, 0x00000000, 1545,", "NULL, (void *) patch::map_page::header, 0x00000000, 1545,"),
+]] + [(BRIEFING, a, b) for a, b in [
+    ('#include "../main_layout.h"\n', '#include "../main_layout.h"\n#include "patches/map_page.h"\n'),
+    ("764, 576, 1720, 296, 0, 0, 0, 0, 0, NULL, dk2::CButton_render_53A280,", "764, 576, 1720, 296, 0, 0, 0, 0, 0, NULL, (void *) patch::map_page::briefing_main,"),
+    ("764, 1104, 1720, 480, 0, 0, 0, 0, 0, NULL, dk2::CButton_render_53A280,", "764, 1104, 1720, 480, 0, 0, 0, 0, 0, NULL, (void *) patch::map_page::briefing_sub,"),
+    ("764, 436, 1720, 128, 0, 0, 0, 0, 0, NULL, dk2::CButton_render_532350,", "892, 436, 1592, 128, 0, 0, 0, 0, 0, NULL, (void *) patch::map_page::briefing_heading,"),
+    ("764, 964, 1720, 128, 0, 0, 0, 0, 0, NULL, dk2::CButton_render_532350,", "892, 1040, 1592, 128, 0, 0, 0, 0, 0, NULL, (void *) patch::map_page::briefing_heading,"),
 ]]
 ESC_ENTRY = "    buttons.emplace_back() = patch::encyclopedia::esc_menu_button();  // Soles: Encyclopedia of Sacrifices\n"
 

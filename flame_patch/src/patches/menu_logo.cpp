@@ -11,7 +11,6 @@
 #include <dk2_globals.h>
 #include "patches/menu_logo.h"
 #include "patches/logo_scale.h"
-#include "patches/menu_look.h"
 
 namespace {
     // The logo is 27% of the screen's height (291 px at 1080p; the art itself is 190 px), so it is as big against the menu
@@ -51,7 +50,6 @@ namespace {
 }
 
 int __cdecl patch::menu_logo::render(dk2::CButton *btn, dk2::CFrontEndComponent *front) {
-    patch::menu_look::main_menu_drawn();
     dk2::AABB tmp, box = *btn->getScreenAABB(&tmp);
     dk2::AABB s = *front->cgui_manager.scaleAabb_2560_1920(&tmp, &box);
     dk2::MySurface *logo = scaled(front->Logo_surf, s.maxX - s.minX, (int) front->cgui_manager.height);
