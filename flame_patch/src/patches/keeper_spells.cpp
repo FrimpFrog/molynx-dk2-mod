@@ -37,6 +37,10 @@
 //   0x0069E92D   shot process type 13 (Turncoat, 0x004AE550)    -> shotTurncoat
 //   0x0069E982   shot process type 18 (Raise Dead, 0x004AE880)  -> shotRaiseDead
 //   0x0069E9E8   shot process type 24 (0x004AEE50): only read, never written
+//   0x004AB281   E8 rel32 call CShot::fun_4AD730 (event 0x40, the shot's first tick) -> shotFirstTick. The Raise Dead shot's
+//                record only runs its process on event 4, "the shot touched something", and its collision test only finds a
+//                body right under the shot. A Resurrect cast beside the body (allowed: 1.5 tiles) therefore took the mana and
+//                did nothing. Resurrect now does its work on the first tick, wherever the click was.
 //
 
 #include <Windows.h>
@@ -53,6 +57,7 @@ namespace {
     // ------------------------------------------------------------------ ids and tuning
     constexpr uint8_t SP_TURNCOAT = 7, SP_HEAL = 10, SP_BRIBE = 12, SP_RESURRECT = 15;   // KeeperSpells ids
     constexpr uint32_t BRIBE_MARK = 1;          // shotData2 of Bribe's record (Turncoat shot 31, process type 13)
+    constexpr uint8_t PROCESS_RAISE_DEAD = 18;
     constexpr uint32_t RESURRECT_MARK = 1;      // shotData2 of Resurrect's record (Raise Dead shot 40, type 18)
     constexpr int32_t BRIBE_GOLD_PER_LEVEL_SQ = 200;
     constexpr uint32_t EFFECT_RESURRECT = 187;  // Effects: "Special Resurrect Creature"
@@ -69,7 +74,7 @@ namespace {
         // dead body
         BODY_TYPE = 0x128 /*u8*/, BODY_LEVEL = 0x12D /*u8*/,
         // shot
-        SHOT_OWNER = 0x28 /*u16*/, SHOT_POS = 0x131 /*3 x i32*/, SHOT_DATA2 = 0x141 /*u32*/, SHOT_TARGET = 0x147 /*u16*/, SHOT_AGE = 0x12D /*u32, ++ at the start of every CShot::tick (0x004AB180)*/,
+        SHOT_OWNER = 0x28 /*u16*/, SHOT_POS = 0x131 /*3 x i32*/, SHOT_DATA2 = 0x141 /*u32*/, SHOT_TARGET = 0x147 /*u16*/, SHOT_RECORD = 0x125 /*ptr*/, SHOT_REC_PROCESS = 0x6C /*u8, in that record*/, SHOT_AGE = 0x12D /*u32, ++ at the start of every CShot::tick (0x004AB180)*/,
         // CPlayer
         PLAYER_TAG = 0x04, PLAYER_MONEY = 0x7E /*i32*/, PLAYER_MANA_SPENT = 0x10F2 /*i32, += cost at cast*/,
         // per-player spell info (stride 0x11): +5 last cast tick
@@ -82,6 +87,7 @@ namespace {
 
     // ------------------------------------------------------------------ the game's functions
     typedef uint32_t (__thiscall *game_tick_fn)(void *world);                                        // 0x00517490
+    typedef int (__thiscall *shot_event_fn)(uint8_t *shot, uint32_t event);                          // 0x004AD730
     typedef int (__thiscall *validate_creature_fn)(void *player, uint32_t spell, uint32_t target, uint32_t flags); // 0x004BBA40
     typedef int (__thiscall *validate_land_fn)(void *player, uint32_t spell, int32_t *pos, uint32_t flags);        // 0x004BB8A0
     typedef void (__thiscall *set_state_fn)(void *player, uint32_t spell, uint32_t state);           // 0x004BAF40
@@ -248,6 +254,8 @@ namespace {
     // null = this body can be raised, otherwise why not
     const char *bodyRefusal(uint8_t *b) {
         if (at<uint32_t>(b, THING_TYPE) != 6) return "not a body";
+        // removing a body (vtable +0x20 -> 0x004B2AD0) only empties +0x40; it leaves the lists later in the same tick
+        if (at<int32_t>(b, 0x40) <= 0) return "already being removed";
         if (((thing_bool_fn) vtable(b)[0x74 / 4])(b)) return "an Imp is carrying it";
         uint8_t *rec = creatureRecord(b[BODY_TYPE]);
         if (!rec) return "no creature record for its type";
@@ -511,6 +519,13 @@ namespace {
         return 0;
     }
 
+    // the shot's first tick (once per shot: CShot::tick sets +0x149 right after this call)
+    int __fastcall shotFirstTick(uint8_t *shot, void * /*edx*/, uint32_t event) {
+        uint8_t *rec = at<uint8_t *>(shot, SHOT_RECORD);
+        if (rec && rec[SHOT_REC_PROCESS] == PROCESS_RAISE_DEAD && at<uint32_t>(shot, SHOT_DATA2) == RESURRECT_MARK) shotRaiseDead(shot, nullptr);
+        return ((shot_event_fn) 0x004AD730)(shot, event);   // a later "touched a body" event is ignored (shotAlreadyDone)
+    }
+
     // ------------------------------------------------------------------ patching
     // All-or-nothing: every site is verified first (plan), and only then are all of them written (commit).
     struct Site { uintptr_t at; std::vector<uint8_t> expect, bytes; const char *what; };
@@ -602,6 +617,7 @@ namespace {
         ok &= prologue(0x0048FD70, {0x6A, 0xFF, 0x68, 0xE8, 0xB3, 0x64, 0x00, 0x64}, "CCreature::fun_48FD70");
         ok &= prologue(0x004BB010, {0x8B, 0x51, 0x6E, 0x53, 0x8B, 0x5C, 0x24, 0x08}, "CPlayer::sub_4BB010");
         ok &= prologue(0x00517490, {0x8B, 0x41, 0x04, 0x8B, 0x40, 0x04, 0xC3}, "CWorld::getGameTick");
+        ok &= prologue(0x004AD730, {0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x8B}, "CShot::fun_4AD730 (shot event)");
         ok &= prologue(0x004AEE50, {0x66, 0x8B, 0x81, 0x47, 0x01, 0x00, 0x00, 0x53}, "CShot::sub_4AEE50 (process type 24)");
         if (!ok || *(uint32_t *) 0x0069E9E8 != 0x004AEE50) {
             if (ok) mc::log("NOT patched (keeper spells): shot process table type 24 is not 0x004AEE50");
@@ -620,10 +636,11 @@ namespace {
         for (uintptr_t a : {0x004E138Au, 0x004E167Au, 0x00505C6Eu, 0x0050C678u, 0x0050CB46u, 0x00519045u, 0x0051CB5Eu})
             state += hookCall(a, 0x004BAF40, (void *) setState, "set spell state call");
         shots += check(0x0069E92D, le32(0x004AE550), le32((uint32_t) (uintptr_t) shotTurncoat), "shot process type 13 (Turncoat)");
+        shots += hookCall(0x004AB281, 0x004AD730, (void *) shotFirstTick, "shot first tick call");
         shots += check(0x0069E982, le32(0x004AE880), le32((uint32_t) (uintptr_t) shotRaiseDead), "shot process type 18 (Raise Dead)");
-        if (val != 6 || state != 7 || shots != 2) {
+        if (val != 6 || state != 7 || shots != 3) {
             g_plan.clear();
-            mc::log("keeper spells: NOT patched at all (spell validators %d/6, spell state %d/7, shot processes %d/2 verified; see the lines above)", val, state, shots);
+            mc::log("keeper spells: NOT patched at all (spell validators %d/6, spell state %d/7, shot hooks %d/3 verified; see the lines above)", val, state, shots);
             return;
         }
         if (!commit()) {

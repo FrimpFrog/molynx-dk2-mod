@@ -27,7 +27,7 @@ namespace {
     const char *ingredient(const Item &it, char *buf) {
         switch (it.type) {
             case ING_CREATURE: return creatureName(it.typeId);
-            case ING_KEEPER_SPELL: return keeperSpellName(it.typeId);
+            case ING_KEEPER_SPELL: std::snprintf(buf, 32, "%s spell", keeperSpellName(it.typeId)); return buf;
             default: std::snprintf(buf, 32, "Item %d:%d", (int) it.type, (int) it.typeId); return buf;
         }
     }

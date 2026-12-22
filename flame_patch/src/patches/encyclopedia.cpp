@@ -104,6 +104,8 @@ namespace {
     //   PAGE_ENCYCLOPEDIA (Esc menu entry): every Temple recipe;  PAGE_LURES (the book in the tab row): Portal Lures.
     enum Page { PAGE_ENCYCLOPEDIA, PAGE_LURES };
     Page g_mode = PAGE_ENCYCLOPEDIA;
+    // the Temple compares the last offerings with a recipe one by one and in order (0x004F1660): the page says so
+    const char *const ENCYCLOPEDIA_TITLE = "Encyclopedia of Sacrifices: offer them one by one, in this order";
     const char *const LURE_GROUPS[2] = {"Your rooms lure:", "Not yet:"};
 
     // ------------------------------------------------------------------ text
@@ -228,7 +230,7 @@ namespace {
         // only one menu page at a time: the Esc menu windows (22..35) are not drawn under the Encyclopedia
         for (int id = ESC_FIRST; id <= ESC_LAST; id++)
             if (dk2::CWindow *w = window(d, id)) if (w->f44_isCurrent) w->f44_isCurrent = 0;
-        return print(btn, d, 0, 0, g_mode == PAGE_LURES ? g_luresTitle : mbOf(c_title, "Encyclopedia of Sacrifices"), dk2::FontObj_1_instance, 255, CLEAR | CENTER);
+        return print(btn, d, 0, 0, g_mode == PAGE_LURES ? g_luresTitle : mbOf(c_title, ENCYCLOPEDIA_TITLE), dk2::FontObj_1_instance, 255, CLEAR | CENTER);
     }
 
     // the page (also closes the window when the menu was closed some other way, e.g. by Esc)
