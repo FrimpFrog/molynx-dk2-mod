@@ -51,7 +51,8 @@ namespace soles_ency {
     // in the same column.
     struct Row { int entry; int group; };       // entry -1: group title (group) or empty row (group -1)
     constexpr int MAX_ROWS = MAX_SACRIFICES + 8 * G_COUNT;
-    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages, int columns = 2);
+    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages, int columns = 2,
+               bool splitTwoGroups = false);   // group 1 starts the second column, when each group fits one column
 
     // name lookups (from encyclopedia_names.inc); never null
     const char *creatureName(int id);

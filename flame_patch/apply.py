@@ -11,7 +11,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia"]   # src/patches/<name>.cpp with patch::<name>::init(),
                                                      # called in this order (molynx_creatures opens molynx.log)
-EXTRA_SOURCES = ["encyclopedia_core"]                # src/patches/<name>.cpp with no init()
+EXTRA_SOURCES = ["encyclopedia_core", "menu_logo"]                # src/patches/<name>.cpp with no init()
 
 # Flame's own recompiled GUI layout: (file under src/, anchor, lines put right after the anchor)
 FLAME_EDITS = [
@@ -27,6 +27,11 @@ FLAME_EDITS = [
     # finalizeSpawnParty with no members, and its spawn-effect block reads sceneObjects[0] (null) -> crash (19 Dec, L1).
     ("dk2/CWorld.cpp", "        if (v55_bool) {\n",
      ["            if (v68_leaderCreature == nullptr) return;  // Soles: the party spawned no one\n"]),
+]
+# (file under src/, text, its replacement), each found exactly once
+FLAME_REPLACE = [
+    ("dk2/gui/main/win_main.cpp", '#include "main_layout.h"\n', '#include "main_layout.h"\n#include "patches/menu_logo.h"\n'),
+    ("dk2/gui/main/win_main.cpp", "NULL, dk2::CButton_render_5367D0, NULL,", "NULL, (void *) patch::menu_logo::render, NULL,"),
 ]
 ESC_ENTRY = "    buttons.emplace_back() = patch::encyclopedia::esc_menu_button();  // Soles: Encyclopedia of Sacrifices\n"
 
@@ -65,6 +70,14 @@ def main(flame: Path) -> None:
         if rel.endswith("win_esc_options.cpp") and ESC_ENTRY not in text and anchor.endswith("// Continue Game\n"):
             text = text.replace(anchor, ESC_ENTRY + anchor, 1)
         path.write_text(text)
+    for rel, old, new in FLAME_REPLACE:
+        path = src / rel
+        text = path.read_text()
+        if new in text:
+            continue
+        if text.count(old) != 1:
+            sys.exit(f"apply.py: {path} has {text.count(old)} x {old!r}; is this Flame f6e2a3d?")
+        path.write_text(text.replace(old, new))
     print("applied:", ", ".join(PATCHES))
 
 

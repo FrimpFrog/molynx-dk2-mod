@@ -16,7 +16,8 @@
 //    types or fewer it is the game's own answer (nothing changes); with more, the slots drop the
 //    highest-indexed types that can never come through any entrance (not AVAILABLE_VIA_PORTAL, or
 //    IS_UNIQUE: heroes, Jack, the unique creatures) and take the new types in their place, so
-//    every type a portal can bring has a slot (46 slots, 13 portal types in the game).
+//    every type a portal can bring has a slot (46 slots, 13 portal types in the game). The new types a portal can
+//    bring get two slots each, as the vanilla ones have through their "Unique" entries (see portal_slots.h).
 // 2. The "seen this type" flag (sub_4C0480 reads, CPlayer::fun_4C04A0 sets): it is stored in the
 //    portal list at player + 0xB58 + 18 * type, which for type 47 and up is past the list's end
 //    (type 47 writes into fE93_possessedCreatureInitialGold, 48..50 into fE97_roomRemovalInfos).
@@ -38,6 +39,7 @@
 #include <unordered_map>
 #include <vector>
 #include "patches/molynx_creatures.h"
+#include "patches/portal_slots.h"
 #include "tools/bug_hunter.h"
 
 namespace {
@@ -79,15 +81,9 @@ namespace {
 
     void buildSlots(void *w) {
         uint32_t count = creatureCount(w);
-        g_slots.clear();
-        if (count <= GAME_SLOTS) return;
-        uint32_t extra = count - GAME_SLOTS;
-        std::vector<bool> dropped(GAME_SLOTS, false);
-        for (int i = GAME_SLOTS - 1; i >= 0 && extra > 0; --i) {   // highest indexes first
-            if (neverByEntrance(w, typeByIndex(w, i))) { dropped[i] = true; --extra; }
-        }
-        for (uint32_t i = 0; i < GAME_SLOTS; ++i) if (!dropped[i]) g_slots.push_back(i);
-        for (uint32_t i = GAME_SLOTS; i < count && g_slots.size() < GAME_SLOTS; ++i) g_slots.push_back(i);
+        g_slots = soles_slots::build(count, GAME_SLOTS, [w](uint32_t i) { return typeByIndex(w, i); },
+                                     [w](uint8_t type) { return neverByEntrance(w, type); });
+        if (g_slots.empty()) return;
         std::string line = "portal slots (" + std::to_string(count) + " creature types):";
         for (uint32_t i : g_slots) line += " " + std::to_string(typeByIndex(w, i));
         if (line != g_lastLogged) {

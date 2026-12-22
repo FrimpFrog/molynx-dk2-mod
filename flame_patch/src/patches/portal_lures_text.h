@@ -77,6 +77,7 @@ namespace portal_lures_text {
         int32_t gold;           // CPlayer +0x7E
         int32_t mana;           // CPlayer +0x82
         bool lairByWater;       // one of the keeper's Lair tiles touches Water (lairNextToWater)
+        int32_t portalCreatures, portalLimit;   // creatures that count towards the Portals' limit, and the limit
     };
 
     struct Need {               // one thing that is shown as missing
@@ -93,6 +94,8 @@ namespace portal_lures_text {
         bool waterOk = true;        // the Tentacle's water rule (true for every other type)
         bool lureRoomWorks = false;
         uint8_t lureRoom = 0;
+        int32_t owned = 0;          // the keeper's creatures of this type
+        int32_t roomFor = -1;       // how many more the lure room has weight for; -1: no limit (the Lair)
         int needCount = 0;
         Need needs[MAX_ENTRIES + 2];
         bool attracted() const { return entriesHold && waterOk; }      // the patched game's attraction check
@@ -142,6 +145,8 @@ namespace portal_lures_text {
         // the Portal's weight: the first entry's low byte as a room type (the static zero entry when there is none)
         r.lureRoom = count > 0 ? (uint8_t) (entries[0].value & 0xFF) : 0;
         r.lureRoomWorks = r.lureRoom == ROOM_LAIR || k.lure[r.lureRoom] - k.owned[type] > 0;
+        r.owned = k.owned[type];
+        if (r.lureRoom != ROOM_LAIR) r.roomFor = r.lureRoomWorks ? k.lure[r.lureRoom] - r.owned : 0;
         if (!r.lureRoomWorks && !lureRoomListed && r.lureRoom != 0) {
             uint8_t state = k.tiles[r.lureRoom] <= 0 ? LURE_NONE : k.lure[r.lureRoom] <= 0 ? LURE_IDLE : LURE_FULL;
             r.needs[r.needCount++] = {KIND_ROOM, r.lureRoom, k.tiles[r.lureRoom], 0, state};
@@ -159,7 +164,7 @@ namespace portal_lures_text {
         std::wstring s;
         if (n.kind == KIND_LAIR_WATER) {
             const wchar_t *rn = names.room[ROOM_LAIR];
-            return std::wstring((rn && *rn) ? rn : L"Lair") + L" next to water (no)";
+            return std::wstring((rn && *rn) ? rn : L"Lair") + L" touching water";
         }
         if (n.kind == KIND_GOLD) s = L"Gold";
         else if (n.kind == KIND_MANA) s = L"Mana";
@@ -228,18 +233,34 @@ namespace portal_lures_text {
     }
 
     // The Portal Lures page (the book button in the tab row): one line per creature, in two groups.
-    //   group 0 "Your rooms lure": the lured creatures by name; "Nothing yet" when none is.
+    //   group 0 "Your rooms lure": "Warlock: 2 here, room for 3 more", or "Goblin: 4 here" (the Lair lures without a
+    //   limit); "Nothing yet" when none is.
     //   group 1 "Not yet": "Dragon: Lair 12/25, Hatchery 0/25" for each creature that is not lured.
     // With no Portal, group 0 starts with a line saying so (the rules still apply once one is claimed).
     // With no creature able to come through a Portal on this level, group 0 holds one line saying so.
     // The same evaluate() results as the tooltip; only the wording differs.
+    // The title says how full the Portals are: "Portal Lures: 8 of 15 creatures", and at the limit ", claim another Portal".
     struct PageLine { uint8_t group; std::wstring text; };
+    struct Page { std::wstring title; std::vector<PageLine> lines; };
+    inline std::wstring pageTitle(const Keeper &k) {
+        std::wstring s = L"Portal Lures";
+        if (k.portalLimit <= 0) return s;
+        s += L": " + std::to_wstring(k.portalCreatures) + L" of " + std::to_wstring(k.portalLimit) + L" creatures";
+        if (k.portalCreatures >= k.portalLimit) s += L", claim another Portal for more";
+        return s;
+    }
+    inline std::wstring luredLine(const Result &r, const Names &names) {
+        std::wstring s = creatureName(r.type, names) + L": " + (r.owned ? std::to_wstring(r.owned) + L" here" : std::wstring(L"none yet"));
+        if (r.roomFor >= 0) s += L", room for " + std::to_wstring(r.roomFor) + (r.owned ? L" more" : L"");
+        return s;
+    }
     inline std::vector<PageLine> pageLines(const Result *results, int n, const Names &names, bool hasPortal) {
         std::vector<PageLine> out;
-        if (!hasPortal) out.push_back({0, L"No Portal yet: claim one to call these creatures."});
+        if (!hasPortal) out.push_back({0, L"No Portal yet: claim one to call these creatures"});
+
         if (n <= 0) { out.push_back({0, L"No creatures can answer a Portal in this realm."}); return out; }
         int lured = 0;
-        for (int i = 0; i < n; ++i) if (results[i].lured()) { out.push_back({0, creatureName(results[i].type, names)}); ++lured; }
+        for (int i = 0; i < n; ++i) if (results[i].lured()) { out.push_back({0, luredLine(results[i], names)}); ++lured; }
         if (lured == 0) out.push_back({0, L"Nothing yet"});
         for (int i = 0; i < n; ++i) {
             const Result &r = results[i];
