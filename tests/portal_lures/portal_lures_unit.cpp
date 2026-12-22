@@ -65,9 +65,9 @@ int main() {
         CHECK(!r.lured()); CHECK(needs(r) == L"Lair 24/25");
         // the water rule: sizes met but no Lair beside Water -> not attracted (the data's entries still hold)
         r = lt::evaluate(55, tentacle, 2, K().has(LAIR, 25, 9).has(TEMPLE, 25, 2));
-        CHECK(r.entriesHold && !r.waterOk && !r.attracted() && !r.lured()); CHECK(needs(r) == L"Lair next to water (no)");
+        CHECK(r.entriesHold && !r.waterOk && !r.attracted() && !r.lured()); CHECK(needs(r) == L"Lair touching water");
         r = lt::evaluate(55, tentacle, 2, K().has(LAIR, 12, 9));
-        CHECK(needs(r) == L"Lair next to water (no), Lair 12/25, Temple 0/25");
+        CHECK(needs(r) == L"Lair touching water, Lair 12/25, Temple 0/25");
         // the rule is the Tentacle's only: another creature with the same rooms ignores it
         CHECK(lt::evaluate(51, tentacle, 2, K().has(LAIR, 25, 9).has(TEMPLE, 25, 2)).lured());
     }
@@ -138,9 +138,9 @@ int main() {
         std::vector<lt::Result> rs = {lt::evaluate(54, krefft, 2, k), lt::evaluate(51, dragon2, 2, k), lt::evaluate(55, tentacle, 2, k)};
         auto lines = lt::pageLines(rs.data(), (int) rs.size(), n, true);
         CHECK(lines.size() == 3);
-        CHECK(lines[0].group == 0 && lines[0].text == L"Krefft");
+        CHECK(lines[0].group == 0 && lines[0].text == L"Krefft: none yet, room for 4");
         CHECK(lines[1].group == 1 && lines[1].text == L"Dragon: Lair 12/25, Hatchery 0/25");
-        CHECK(lines[2].group == 1 && lines[2].text == L"Tentacle: Lair next to water (no), Lair 12/25, Temple 0/25");
+        CHECK(lines[2].group == 1 && lines[2].text == L"Tentacle: Lair touching water, Lair 12/25, Temple 0/25");
         // the page and the tooltip agree on who is lured
         std::wstring tip = lt::tooltipSuffix(rs.data(), (int) rs.size(), n, 500);
         CHECK(tip.find(L"lure: Krefft.") != std::wstring::npos && tip.find(L"Dragon (Lair 12/25, Hatchery 0/25)") != std::wstring::npos);

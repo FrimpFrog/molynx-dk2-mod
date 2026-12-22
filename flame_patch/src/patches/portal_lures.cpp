@@ -31,6 +31,7 @@
 // Game functions called (their first bytes are checked too):
 //   0x004DC810  CPlayer::sub_4DC810(type)                thiscall, ret 4   every attraction entry holds
 //   0x004DCE70  sub_4DCE70(CRoom *)                      cdecl            a room's lure weight
+//   0x004DC760  CPlayer::sub_4DC760()                 thiscall         the creatures the keeper's Portals allow in all
 //   0x00506400  CCreaturePool::sub_506400(type)          thiscall, ret 4   type is in the pool (CPlayer +0x1109)
 //   0x00553A60  MyMbStringList_idx1091_getMbString(id)   cdecl            a text of Text.str
 //   0x00553B90  MBToUni_convert(src, dst, cap)           cdecl
@@ -56,6 +57,8 @@ namespace {
     // ------------------------------------------------------------------ the game (DKII.EXE 1.70)
     constexpr uintptr_t TOOLTIP_CALL = 0x0042E78C, TOOLTIP_TEXT_FN = 0x0042D4A0;
     constexpr uintptr_t ATTRACT_OK_FN = 0x004DC810, ROOM_LURE_FN = 0x004DCE70, POOL_HAS_FN = 0x00506400;
+    constexpr uintptr_t PORTAL_LIMIT_FN = 0x004DC760;    // CPlayer::sub_4DC760(): how many creatures the keeper's Portals allow
+    bool g_limitOk = false;
     constexpr uintptr_t GET_STRING_FN = 0x00553A60, MB_TO_UNI_FN = 0x00553B90, GAME_TICK_FN = 0x00517490;
     constexpr uintptr_t ATTRACT_CALLS[2] = {0x004DBE1C, 0x004DC089};
     wchar_t *const g_wcharBuf = (wchar_t *) 0x00740780;
@@ -82,7 +85,7 @@ namespace {
         // CPlayer
         PLAYER_TAG = 0x04 /*u16*/, PLAYER_CREATURES = 0x06 /*u16*/, PLAYER_ROOMS = 0x36 /*u16*/, PLAYER_MONEY = 0x7E, PLAYER_MANA = 0x82, PLAYER_POOL = 0x1109,
         // CCreature
-        CREATURE_NEXT = 0x10 /*u16*/, CREATURE_TYPE = 0x36F /*u8*/,
+        CREATURE_NEXT = 0x10 /*u16*/, CREATURE_TYPE = 0x36F /*u8*/, CREATURE_FLAGS_3E6 = 0x3E6 /*u8, bit 1: counts towards the Portals' limit*/,
         // MyCreatureDataObj
         DATA_ENTRIES = 0x5DA, DATA_FLAGS = 0x686, DATA_NAME_ID = 0x6AA /*u16*/, DATA_ENTRY_COUNT = 0x788 /*u8*/,
     };
@@ -95,6 +98,7 @@ namespace {
 
     typedef int (__thiscall *text_fn)(void *dpi);
     typedef int (__thiscall *attract_fn)(void *player, uint32_t type);
+    typedef int (__thiscall *limit_fn)(void *player);
     typedef int (__cdecl *lure_fn)(void *room);
     typedef int (__thiscall *pool_fn)(void *pool, uint32_t type);
     typedef uint8_t *(__cdecl *get_string_fn)(uint32_t id);
@@ -224,8 +228,10 @@ namespace {
             uint8_t *c = scene(tag);
             if (!c) break;
             k.owned[c[CREATURE_TYPE]] += 1;
+            if (c[CREATURE_FLAGS_3E6] & 2) k.portalCreatures += 1;      // as the Portal counts them (0x004DC0B8)
             tag = at<uint16_t>(c, CREATURE_NEXT);
         }
+        if (g_limitOk) k.portalLimit = ((limit_fn) PORTAL_LIMIT_FN)(player);
     }
 
     // Every creature type that can come through a Portal on this level, judged for this keeper: the one copy of
@@ -249,9 +255,12 @@ namespace {
         }
         uint32_t count = ((count_fn) vtable(world)[0xC4 / 4])(world);
         if (count > 255) count = 255;
+        bool listed[256] = {};      // the hidden "Unique ..." entries answer +0xB8 with the ordinary type: list each type once
         if (g_mismatchLogged.size() < 256) g_mismatchLogged.assign(256, false);
         for (uint32_t i = 0; i < count; ++i) {
             uint8_t type = (uint8_t) ((type_by_index_fn) vtable(world)[0xB8 / 4])(world, i);
+            if (listed[type]) continue;
+            listed[type] = true;
             uint8_t *data = ((data_by_type_fn) vtable(world)[0xC0 / 4])(world, type);
             if (!data) continue;
             uint32_t flags = at<uint32_t>(data, DATA_FLAGS);
@@ -374,6 +383,7 @@ namespace {
 
     void patchGame() {
         patchWaterRule();
+        g_limitOk = same(PORTAL_LIMIT_FN, {0x33, 0xC0, 0x66, 0x8B, 0x41, 0x36, 0x56, 0x33, 0xF6, 0x57}, "CPlayer::sub_4DC760");
         bool ok = true;
         ok &= same(TOOLTIP_TEXT_FN, {0x53, 0x55, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x86, 0x84, 0x10, 0x00, 0x00}, "CDefaultPlayerInterface::sub_42D4A0");
         ok &= same(ATTRACT_OK_FN, {0x53, 0x8B, 0x54, 0x24, 0x08, 0x55, 0x56, 0x57, 0x8B, 0xF9}, "CPlayer::sub_4DC810");
@@ -412,11 +422,11 @@ namespace patch::portal_lures {
     void init() { patchGame(); }
 
     // the Portal Lures page for the keeper at this machine (CDefaultPlayerInterface_instance 0x006CEA10, +8 player tag)
-    std::vector<portal_lures_text::PageLine> pageForLocalKeeper() {
+    portal_lures_text::Page pageForLocalKeeper() {
         static Judged j;
         uint8_t *dpi = (uint8_t *) 0x006CEA10;
         uint8_t *me = scene(at<uint16_t>(dpi, DPI_PLAYER_TAG));
-        if (!judge(me, j)) return {};
-        return lt::pageLines(j.results.data(), (int) j.results.size(), j.names, j.keeper.tiles[ROOM_PORTAL] > 0);
+        if (!judge(me, j)) return {L"Portal Lures", {}};
+        return {lt::pageTitle(j.keeper), lt::pageLines(j.results.data(), (int) j.results.size(), j.names, j.keeper.tiles[ROOM_PORTAL] > 0)};
     }
 }

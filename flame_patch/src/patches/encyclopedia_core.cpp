@@ -96,12 +96,16 @@ namespace {
         return n;
     }
 
-    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages, int columns) {
+    int layout(const Entry *entries, int n, Row *rows, int maxRows, int rowsPerColumn, int *pages, int columns, bool splitTwoGroups) {
         int r = 0;
+        int first = 0;
+        while (first < n && entries[first].group == 0) first++;
+        bool split = splitTwoGroups && columns == 2 && first > 0 && first < n && first + 2 <= rowsPerColumn && n - first + 2 <= rowsPerColumn;
         auto push = [&](int entry, int group) { if (r < maxRows) rows[r++] = {entry, group}; };
         for (int i = 0; i < n; i++) {
             if (i == 0 || entries[i].group != entries[i - 1].group) {
-                if (i && r % rowsPerColumn != 0) push(-1, -1);                     // gap between groups
+                if (split && i == first) while (r < rowsPerColumn) push(-1, -1);   // side by side
+                else if (i && r % rowsPerColumn != 0) push(-1, -1);                     // gap between groups
                 while (r % rowsPerColumn > rowsPerColumn - 3) push(-1, -1);        // title, its 2nd row and an entry share a column
                 push(-1, entries[i].group);
                 push(-1, -1);                                                      // titles use a bigger font: two rows

@@ -12,9 +12,9 @@
 
 namespace patch::portal_lures {
     void init();
-    // the Portal Lures page (book button in the tab row): lines for the keeper at this machine, from the same
-    // rules as the Portal tooltip; empty when there is no world
-    std::vector<portal_lures_text::PageLine> pageForLocalKeeper();
+    // the Portal Lures page (button in the tab row): title and lines for the keeper at this machine, from the same
+    // rules as the Portal tooltip; no lines when there is no world
+    portal_lures_text::Page pageForLocalKeeper();
 }
 
 #endif // FLAME_PORTAL_LURES_H
