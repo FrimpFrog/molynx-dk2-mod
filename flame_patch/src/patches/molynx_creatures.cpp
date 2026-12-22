@@ -75,8 +75,9 @@ namespace {
     bool neverByEntrance(void *w, uint8_t type) {
         uint8_t *data = dataByType(w, type);
         if (!data) return true;
-        uint32_t flags = *(uint32_t *) (data + DATA_FLAGS_AT);
-        return !(flags & FLAG_AVAILABLE_VIA_PORTAL) || (flags & FLAG_IS_UNIQUE);
+        uint32_t flags = *(uint32_t *) (data + DATA_FLAGS_AT), flags2 = *(uint32_t *) (data + DATA_FLAGS_AT + 4);
+        // flags2 bit 3: may come through a room of type 0x19 (0x004DC064); no creature of the game or the mod has it set
+        return !((flags & FLAG_AVAILABLE_VIA_PORTAL) || (flags2 & 8)) || (flags & FLAG_IS_UNIQUE);
     }
 
     void buildSlots(void *w) {

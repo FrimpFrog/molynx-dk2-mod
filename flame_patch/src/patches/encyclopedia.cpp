@@ -68,7 +68,9 @@ namespace {
     constexpr int ESC_FIRST = 22, ESC_LAST = 35;        // the windows toggleMenu (0x00428710) hides
     constexpr int RPC = 17, ROW_H = 50, TOP = 144, COL_W = 1220, PAGE_H = 860;   // rows: TOP .. the page buttons at 1010
     constexpr int WIN_Y = 180, TITLE_Y = 68;                       // window 54's top; the title, below the HUD's dials
-    constexpr int PANEL[4] = {8, WIN_Y + 48, 2552, WIN_Y + 1236};  // the stone panel, in 2560 x 1920
+    // the stone panel, from window 54's top-left corner: the text view is 2560 x 1280 (0x0041946C) and is shown at y 180
+    // (0x0041A068), so its own top row is the window's
+    constexpr int PANEL[4] = {8, 48, 2552, 1236};
 
     // Rows per column for this screen. The game picks font sizes by screen width (0x00553690, from
     // loadFontByScreenWidth 0x005534D0): FontObj_2 = 14 +4 at exactly 1024 wide, +2 at 800, -2 at 512, +0 otherwise.
@@ -293,7 +295,8 @@ namespace {
         dk2::RtGuiView &v = d->_options;
         dk2::AABB p{PANEL[0], PANEL[1], PANEL[2], PANEL[3]}, tmp;
         dk2::AABB s = *d->cgui_manager.scaleAabb_2560_1920(&tmp, &p);
-        soles_panel::layUnder(v.surf.lpSurface, (int) v.surf.lPitch, (int) v.dwRGBBitCount, v.width, v.height, {s.minX, s.minY, s.maxX, s.maxY});
+        soles_panel::layUnder(v.surf.lpSurface, (int) v.surf.lPitch, (int) v.dwRGBBitCount, v.width, v.height, {s.minX, s.minY, s.maxX, s.maxY},
+                              soles_panel::frameOf((int) d->cgui_manager.height));
         d->createSurfacesForView_42CDF0(&v);
         return 1;
     }

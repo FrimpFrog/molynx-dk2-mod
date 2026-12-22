@@ -94,22 +94,21 @@ namespace soles_panel {
         return out | (oa > 255 ? 255 : oa) << 24;
     }
 
-    // Lay the panel under the text of a w x h view. bpp 32: A8R8G8B8; 16: A4R4G4B4. Anything else is left alone.
-    inline bool layUnder(void *bits, int pitch, int bpp, int w, int h, Rect r) {
+    // Lay the panel under the text of a w x h view, with a frame f pixels thick. bpp 32: A8R8G8B8; 16: A4R4G4B4. Anything else is left alone.
+    inline bool layUnder(void *bits, int pitch, int bpp, int w, int h, Rect r, int f) {
         if (!bits || (bpp != 32 && bpp != 16) || r.x1 <= r.x0 || r.y1 <= r.y0) return false;
         // the stone is computed once per size (this runs every frame while the page is open)
         static std::vector<uint32_t> cache;
         static Rect made{0, 0, 0, 0};
-        static int madeH = 0;
+        static int madeF = 0;
         const int rw = r.x1 - r.x0;
-        if (made.x0 != r.x0 || made.y0 != r.y0 || made.x1 != r.x1 || made.y1 != r.y1 || madeH != h) {
+        if (made.x0 != r.x0 || made.y0 != r.y0 || made.x1 != r.x1 || made.y1 != r.y1 || madeF != f) {
             const Stone stone;
-            const int f = frameOf(h);
             cache.resize((size_t) rw * (size_t) (r.y1 - r.y0));
             for (int y = r.y0; y < r.y1; ++y)
                 for (int x = r.x0; x < r.x1; ++x) cache[(size_t) (y - r.y0) * rw + (x - r.x0)] = ALPHA << 24 | colorAt(stone, r, f, x, y);
             made = r;
-            madeH = h;
+            madeF = f;
         }
         Rect c = r;                                                 // the frame follows r; only the visible part is drawn
         if (c.x0 < 0) c.x0 = 0; if (c.y0 < 0) c.y0 = 0; if (c.x1 > w) c.x1 = w; if (c.y1 > h) c.y1 = h;
