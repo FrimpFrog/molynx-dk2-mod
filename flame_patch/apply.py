@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia", "menu_look"]   # src/patches/<name>.cpp with patch::<name>::init(),
+PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia", "menu_look", "map_page"]   # src/patches/<name>.cpp with patch::<name>::init(),
                                                      # called in this order (molynx_creatures opens molynx.log)
 EXTRA_SOURCES = ["encyclopedia_core", "menu_logo"]                # src/patches/<name>.cpp with no init()
 
@@ -32,7 +32,18 @@ FLAME_EDITS = [
 FLAME_REPLACE = [
     ("dk2/gui/main/win_main.cpp", '#include "main_layout.h"\n', '#include "main_layout.h"\n#include "patches/menu_logo.h"\n'),
     ("dk2/gui/main/win_main.cpp", "NULL, dk2::CButton_render_5367D0, NULL,", "NULL, (void *) patch::menu_logo::render, NULL,"),
-]
+    # Map Select pages (Skirmish, Multiplayer): the same renderers, scaled to the screen (map_page.h)
+] + [r for page, rows, card in (("single_player/win_skirmish_map_select", "5410C0", "540600"), ("multiplayer/win_map_select", "540BC0", "540220"))
+     for f in [f"dk2/gui/main/{page}.cpp"] for kind in ["skirmish" if rows == "5410C0" else "multi"] for r in [
+    (f, '#include "../main_layout.h"\n', '#include "../main_layout.h"\n#include "patches/map_page.h"\n'),
+    (f, "NULL, dk2::CButton_render_541940,", "NULL, (void *) patch::map_page::table,"),
+    (f, "NULL, dk2::CButton_render_537C30,", "NULL, (void *) patch::map_page::picture,"),
+    (f, f"NULL, dk2::CButton_render_{card},", f"NULL, (void *) patch::map_page::card_{kind},"),
+    (f, "dk2::CListBox_sub_530440, dk2::CButton_render_" + rows + ",", f"(void *) patch::map_page::pick, (void *) patch::map_page::rows_{kind},"),
+    (f, "NULL, dk2::CButton_render_5322F0, 0x00000000, 1544,", "NULL, (void *) patch::map_page::header, 0x00000000, 1544,"),
+    (f, "NULL, dk2::CButton_render_5322F0, 0x00000000, 194,", "NULL, (void *) patch::map_page::header, 0x00000000, 194,"),
+    (f, "NULL, dk2::CButton_render_5322F0, 0x00000000, 1545,", "NULL, (void *) patch::map_page::header, 0x00000000, 1545,"),
+]]
 ESC_ENTRY = "    buttons.emplace_back() = patch::encyclopedia::esc_menu_button();  // Soles: Encyclopedia of Sacrifices\n"
 
 
