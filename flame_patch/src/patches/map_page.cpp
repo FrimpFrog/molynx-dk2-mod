@@ -41,6 +41,7 @@ namespace {
 
     const copy_fn gameCopy = (copy_fn) 0x0052CF90;
     const text_fn gameText = (text_fn) 0x0062CAE0;
+    const text_fn gameMeasure = (text_fn) 0x0062CD80;        // the same, without drawing
     const blt_fn gameBlt = (blt_fn) 0x005B57F0;
     const unlock_fn gameUnlock = (unlock_fn) 0x005B5C90;
     const lock_fn gameLock = (lock_fn) 0x005B5BE0;
@@ -169,14 +170,17 @@ namespace {
 
     // ---- fonts: the game has the menu font at 12, 14, 16, 18, 20, 24, 28 and 36 ----
     struct Size { int points; dk2::FontObj *font; };
-    dk2::FontObj *fontFor(dk2::FontObj *asked, float s) {
+    dk2::FontObj *fontFor(dk2::FontObj *asked, float s, dk2::FontObj *below = nullptr) {      // below: smaller than this one
         const Size sizes[] = {{12, &dk2::g_FontObj2_instance}, {14, &dk2::g_FontObj3_instance}, {16, &dk2::g_FontObj4_instance},
                               {18, &dk2::g_FontObj5_instance}, {20, &dk2::g_FontObj6_instance}, {24, &dk2::g_FontObj7_instance},
                               {28, &dk2::g_FontObj8_instance}, {36, &dk2::g_FontObj9_instance}};
         float want = 0;
         for (const Size &z : sizes) if (z.font == asked) want = z.points * s * 1.08f;
-        dk2::FontObj *best = asked;
-        for (const Size &z : sizes) if (z.points <= want && z.font->font) best = z.font;
+        dk2::FontObj *best = below ? nullptr : asked;
+        for (const Size &z : sizes) {
+            if (z.font == below) break;
+            if (z.points <= want && z.font->font) best = z.font;
+        }
         return best;
     }
 
@@ -267,7 +271,8 @@ namespace {
         {0x540394, 0x52CF90, (void *) copyHook}, {0x5403D2, 0x62CAE0, (void *) textInBoxHook},
         {0x5404C3, 0x62CAE0, (void *) textOnPageHook}, {0x540578, 0x62CAE0, (void *) textBelowHook},
     };
-    constexpr uintptr_t SLIDER = 0x00551490;
+    constexpr uintptr_t SLIDER = 0x00551490, PATCHED = 0x00540000;
+    constexpr size_t PATCHED_SIZE = 0x12000;
     const uint8_t SLIDER_BYTES[5] = {0x83, 0xEC, 0x44, 0x53, 0x55};
 
     // The list: 8 rows of 19 pixels at 640x480. One row height, an eighth of the list's box in whole pixels, serves the
@@ -298,6 +303,173 @@ namespace {
         list->itemHeight = clicks;
         return r;
     }
+}
+
+// ---- Mission Briefing: two pictures on the left, each beside its objective ----
+namespace {
+    const render_fn gameBriefing = (render_fn) 0x0053A280;
+    struct Shot { uint64_t key = 0; int w = 0, h = 0; std::vector<uint32_t> px; };       // scaled once, then only copied
+    Shot g_shot[2];
+    // on the game's 2560x1920 grid; the top of each half is its heading's bar
+    const dk2::AABB SHOT[2] = {{80, 436, 820, 1012}, {80, 1040, 820, 1616}};
+    constexpr int PANEL_X = 848, TEXT_X = 892, TEXT_END = 2500, HEAD = 128, PAD = 26;
+
+    dk2::AABB onScreen(dk2::CFrontEndComponent *front, dk2::AABB b) {
+        dk2::AABB tmp;
+        return *front->cgui_manager.scaleAabb_2560_1920(&tmp, &b);
+    }
+
+    // a see-through bar like the page's own (Objective-00..04): flat colour, its two left corners cut
+    void bar(const dk2::MySurface &dst, dk2::AABB r, int red, int green, int blue, int alpha, int cut) {
+        int W = (int) dst.size.w, H = (int) dst.size.h;
+        for (int y = r.minY < 0 ? 0 : r.minY; y < r.maxY && y < H; y++) {
+            int edge = y - r.minY < r.maxY - 1 - y ? y - r.minY : r.maxY - 1 - y, x0 = r.minX + (edge < cut ? cut - edge : 0);
+            uint8_t *p = (uint8_t *) dst.lpSurface + (ptrdiff_t) y * dst.lPitch + (ptrdiff_t) (x0 < 0 ? 0 : x0) * 4;
+            for (int x = x0 < 0 ? 0 : x0; x < r.maxX && x < W; x++, p += 4) {
+                p[0] = (uint8_t) (p[0] + (blue - p[0]) * alpha / 255);
+                p[1] = (uint8_t) (p[1] + (green - p[1]) * alpha / 255);
+                p[2] = (uint8_t) (p[2] + (red - p[2]) * alpha / 255);
+            }
+        }
+    }
+
+    // a fingerprint of the picture, cheap enough for every frame: has the page loaded another one?
+    uint64_t shotKey(dk2::MyDdSurfaceEx *s) {
+        int st = -1;
+        gameLock(&st, s, nullptr);
+        if (st < 0) return 0;
+        const dk2::MySurface &m = *s->updateDesc();
+        uint64_t k = 0;
+        if (m.lpSurface && (int) m.size.h > 0 && m.lPitch > 0) {
+            k = 1469598103934665603ull ^ ((uint64_t) (uint32_t) m.size.w << 32 | (uint32_t) m.size.h);
+            int row = (int) m.size.w * (int) m.desc.dwRGBBitCount / 32;                  // whole words in a row
+            for (int y = 0; y < (int) m.size.h; y += 5)
+                for (int x = y % 7; x < row; x += 7)
+                    k = (k ^ ((const uint32_t *) ((const uint8_t *) m.lpSurface + (ptrdiff_t) y * m.lPitch))[x]) * 1099511628211ull;
+            if (!k) k = 1;
+        }
+        gameUnlock(s);
+        return k;
+    }
+
+    void shot(dk2::CFrontEndComponent *front, int i) {
+        uint8_t *f = (uint8_t *) front;
+        if (!*(const int *) (f + 0x30F08 + i * 4)) return;                              // not loaded
+        dk2::MyDdSurfaceEx *s = (dk2::MyDdSurfaceEx *) (f + 0x30E68 + i * 0x50);
+        const dk2::MySurface &dst = front->surf65_btnRenderOut;
+        dk2::AABB r = onScreen(front, SHOT[i]);
+        int w = r.maxX - r.minX, h = r.maxY - r.minY;
+        if (w < 1 || h < 1 || w > 4096 || h > 4096) return;
+        Shot &p = g_shot[i];
+        uint64_t key = shotKey(s);
+        if (!key) return;
+        if (p.key != key || p.w != w || p.h != h) {
+            if (!readBack(s)) return;
+            p.px.resize((size_t) w * h);
+            soles_logo::resample((const uint8_t *) g_read.data(), g_readW, g_readH, g_readW * 4, p.px.data(), w, h);
+            p.key = key; p.w = w; p.h = h;
+        }
+        int W = (int) dst.size.w, H = (int) dst.size.h, x0 = r.minX < 0 ? 0 : r.minX, x1 = r.maxX > W ? W : r.maxX;
+        if (x1 <= x0) return;
+        for (int y = r.minY < 0 ? 0 : r.minY; y < r.maxY && y < H; y++)
+            memcpy((uint8_t *) dst.lpSurface + (ptrdiff_t) y * dst.lPitch + (ptrdiff_t) x0 * 4,
+                   p.px.data() + (size_t) (y - r.minY) * w + (x0 - r.minX), (size_t) (x1 - x0) * 4);
+    }
+
+    void panel(dk2::CFrontEndComponent *front, int i) {
+        const dk2::MySurface &dst = front->surf65_btnRenderOut;
+        const dk2::AABB &at = SHOT[i];
+        int cut = (int) std::lround((int) front->cgui_manager.height / 480.0f * 3);
+        bar(dst, onScreen(front, {PANEL_X, at.minY, 2560, at.minY + HEAD}), 150, 50, 0, 120, cut);
+        bar(dst, onScreen(front, {PANEL_X, at.minY + HEAD + 12, 2560, at.maxY}), 0, 0, 0, 180, cut);
+    }
+
+    const uint8_t *briefingLine(int i) { return ((const uint8_t *(__cdecl *)(int)) 0x00553AC0)(i); }
+
+    bool blank(const uint8_t *text) {                       // the texts are numbers into the game's character table
+        wchar_t w[512] = {0};
+        return !text || !((int (__cdecl *)(const uint8_t *, wchar_t *, int)) 0x00553B90)(text, w, 512) || w[0] <= L' ';
+    }
+
+    // the height the text takes in the box; drawn, or only measured
+    int paragraph(dk2::AABB r, const uint8_t *text, dk2::FontObj *font, bool draw) {
+        alignas(4) uint8_t writer[0x80];
+        int st = 0, used[4] = {0, 0, 0, 0};
+        ((void *(__thiscall *)(void *)) 0x0062C8F0)(writer);
+        (draw ? gameText : gameMeasure)(writer, &st, &r, (uint8_t *) text, font, (uint32_t *) used);
+        ((int (__thiscall *)(void *)) 0x0062C9B0)(writer);
+        return used[3] - used[1];
+    }
+
+    dk2::AABB textBox(dk2::CFrontEndComponent *front, int i) {
+        return onScreen(front, {TEXT_X, SHOT[i].minY + HEAD + 12 + PAD, TEXT_END, SHOT[i].maxY});
+    }
+
+    bool plainBriefing(dk2::CFrontEndComponent *front) {    // a page of a single player level, on a 32-bit picture
+        return g_ready && screenIs32(front->surf65_btnRenderOut) && !front->f311B6 && !front->f311BA;
+    }
+
+    // the objective's text (0) or the sub objectives, each with a dash (1); returns whether it fits its box
+    bool objective(dk2::CFrontEndComponent *front, int i, dk2::FontObj *font, bool draw) {
+        dk2::AABB r = textBox(front, i);
+        int bottom = r.maxY;
+        if (i == 0) return blank(briefingLine(2)) || r.minY + paragraph(r, briefingLine(2), font, draw) <= bottom;
+        static uint8_t dash[64];
+        static int made = -1;
+        if (made < 0) made = ((int (__cdecl *)(const wchar_t *, uint8_t *, int)) 0x00553B20)(L"-", dash, sizeof(dash)) != 0;
+        float k = (int) front->cgui_manager.height / 480.0f;
+        int indent = (int) std::lround(13 * k), gap = (int) std::lround(4 * k), end = r.minY;
+        for (int l = 3; l <= 5; l++) {
+            const uint8_t *text = briefingLine(l);
+            if (blank(text)) continue;
+            if (draw && made > 0) paragraph(r, dash, font, true);
+            dk2::AABB t = r;
+            t.minX += indent;
+            end = r.minY + paragraph(t, text, font, draw);
+            r.minY = end + gap;
+        }
+        return end <= bottom;
+    }
+
+    dk2::FontObj *briefingFont(dk2::CFrontEndComponent *front, dk2::FontObj *asked, dk2::FontObj *below = nullptr) {
+        float sx = (int) front->cgui_manager.width / 640.0f, sy = (int) front->cgui_manager.height / 480.0f;
+        return fontFor(asked, sy < sx ? sy : sx, below);
+    }
+
+    // both texts in one size: the biggest that lets both fit
+    dk2::FontObj *objectiveFont(dk2::CFrontEndComponent *front) {
+        dk2::FontObj *font = briefingFont(front, &dk2::g_FontObj3_instance);
+        while (!objective(front, 0, font, false) || !objective(front, 1, font, false)) {
+            dk2::FontObj *smaller = briefingFont(front, &dk2::g_FontObj3_instance, font);
+            if (!smaller) break;
+            font = smaller;
+        }
+        return font;
+    }
+
+    int half(dk2::CButton *btn, dk2::CFrontEndComponent *front, int i) {
+        if (!plainBriefing(front)) return gameBriefing(btn, front);
+        shot(front, i);
+        panel(front, i);
+        dk2::FontObj *font = objectiveFont(front);
+        dk2::Bgraf old = font->color, white{255, 255, 255, 255, 0};
+        int st;
+        font->setColor(&st, &white);
+        objective(front, i, font, true);
+        font->setColor(&st, &old);
+        return 1;
+    }
+}
+
+int __cdecl patch::map_page::briefing_main(dk2::CButton *btn, dk2::CFrontEndComponent *front) { return half(btn, front, 0); }
+int __cdecl patch::map_page::briefing_sub(dk2::CButton *btn, dk2::CFrontEndComponent *front) { return half(btn, front, 1); }
+
+int __cdecl patch::map_page::briefing_heading(dk2::CButton *btn, dk2::CFrontEndComponent *front) {
+    dk2::FontObj *asked = &dk2::g_FontObj5_instance, *font = briefingFont(front, asked);
+    if (font == asked) { gameHeader(asked, btn, front); return 1; }
+    Recolor color(font, asked);
+    gameHeader(font, btn, front);
+    return 1;
 }
 
 int __cdecl patch::map_page::table(dk2::CButton *btn, dk2::CFrontEndComponent *front) {
@@ -363,7 +535,7 @@ void patch::map_page::init() {
     if (memcmp((const void *) SLIDER, SLIDER_BYTES, 5) != 0) { mc::log("map page: NOT patched, %08X differs", (unsigned) SLIDER); return; }
     uint8_t *back = (uint8_t *) VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     DWORD old;
-    if (!back || !VirtualProtect((void *) 0x540000, 0x12000, PAGE_EXECUTE_READWRITE, &old)) { mc::log("map page: NOT patched (memory)"); return; }
+    if (!back || !VirtualProtect((void *) PATCHED, PATCHED_SIZE, PAGE_EXECUTE_READWRITE, &old)) { mc::log("map page: NOT patched (memory)"); return; }
     memcpy(back, SLIDER_BYTES, 5);                           // the entry's three whole instructions, then on into the game's code
     back[5] = 0xE9;
     *(uint32_t *) (back + 6) = (uint32_t) (SLIDER + 5 - ((uintptr_t) back + 10));
@@ -371,8 +543,8 @@ void patch::map_page::init() {
     for (const Site &c : SITES) *(uint32_t *) (c.at + 1) = (uint32_t) ((uintptr_t) c.hook - (c.at + 5));
     *(uint8_t *) SLIDER = 0xE9;
     *(uint32_t *) (SLIDER + 1) = (uint32_t) ((uintptr_t) sliderHook - (SLIDER + 5));
-    VirtualProtect((void *) 0x540000, 0x12000, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), (void *) 0x540000, 0x12000);
+    VirtualProtect((void *) PATCHED, PATCHED_SIZE, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *) PATCHED, PATCHED_SIZE);
     g_ready = true;
     mc::log("map page: patched (scroll bar, map table, %d calls)", (int) (sizeof(SITES) / sizeof(SITES[0])));
 }

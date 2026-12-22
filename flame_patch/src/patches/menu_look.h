@@ -8,7 +8,6 @@
 
 namespace patch::menu_look {
     void init();
-    void main_menu_drawn();     // called by the logo, which only the main menu's first page draws
 }
 
 #endif // FLAME_MENU_LOOK_H
