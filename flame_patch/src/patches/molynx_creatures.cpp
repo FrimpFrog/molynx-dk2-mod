@@ -40,6 +40,7 @@
 #include <vector>
 #include "patches/molynx_creatures.h"
 #include "patches/portal_slots.h"
+#include "patches/arrivals.h"
 #include "tools/bug_hunter.h"
 
 namespace {
@@ -84,6 +85,7 @@ namespace {
         uint32_t count = creatureCount(w);
         g_slots = soles_slots::build(count, GAME_SLOTS, [w](uint32_t i) { return typeByIndex(w, i); },
                                      [w](uint8_t type) { return neverByEntrance(w, type); });
+        patch::arrivals::portal_pass(w);
         if (g_slots.empty()) return;
         std::string line = "portal slots (" + std::to_string(count) + " creature types):";
         for (uint32_t i : g_slots) line += " " + std::to_string(typeByIndex(w, i));

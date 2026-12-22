@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia", "menu_look", "map_page"]   # src/patches/<name>.cpp with patch::<name>::init(),
+PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia", "menu_look", "map_page", "arrivals"]   # src/patches/<name>.cpp with patch::<name>::init(),
                                                      # called in this order (molynx_creatures opens molynx.log)
 EXTRA_SOURCES = ["encyclopedia_core", "menu_logo"]                # src/patches/<name>.cpp with no init()
 
