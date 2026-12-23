@@ -74,6 +74,117 @@ LAUNCHER = [
      "                            \"Move the game folder out of Program Files, for example to your Desktop.\", \"DungeonKeeper 2 Flame\", MB_OK | MB_ICONWARNING);\n"
      "            }\n"),
 ]
+# Testers' reports of 2026-12-23/24.
+#  - "a quarter of the screen is black" (Coolkid): Flame always asks for a 32-bit depth buffer, and took a 24-bit depth buffer when it got no 32-bit one.
+#    Nvidia's driver makes that 3 bytes a pixel and clears it as if it had 4, so only 3/4 of the width is ever cleared and nothing
+#    3D shows in the rest. (Same finding in Wine's ddraw tests.) Now such a buffer is refused and the 16-bit one is used.
+#  - "doesn't want to load anymore" (Impboy): the game closed when the renderer had no mode of the size asked for. Picking
+#    1024x768 in the launcher turns the GOG renderer on, and that one didn't know the sizes of menu-res and game-res.
+SCREEN = [
+    ("dk2/MyWindow.cpp",
+     """               && !this->createZBufferSurf(0x20u)
+               && !this->createZBufferSurf(0x18u)) {
+        this->createZBufferSurf(0x10u);
+    }
+""",
+     """               && !this->createZBufferSurf(0x20u)
+               && !this->createZBufferSurf(0x18u)
+               && !this->createZBufferSurf(0x10u)) {
+        patch::molynx_creatures::log("screen: no depth buffer for %ux%u", dwWidth, dwHeight);
+    }
+"""),
+    ("dk2/MyWindow.cpp",
+     """    if ( lpdd->CreateSurface(&desc, &this->zbufferSurf, NULL) >= 0 ) {
+""",
+     """    if ( lpdd->CreateSurface(&desc, &this->zbufferSurf, NULL) >= 0 ) {
+        if (!*o_gog_enabled) {  // the GOG renderer makes its own, always 32 bits wide
+            DDSURFACEDESC got;
+            memset(&got, 0, sizeof(got));
+            got.dwSize = sizeof(DDSURFACEDESC);
+            bool known = (*p_f275_zbufferSurf)->GetSurfaceDesc(&got) >= 0;
+            bool refuse = dwMipMapCount == 24 && (!known || got.lPitch < dwWidth * 4);  // 3 bytes a pixel: 3/4 of the screen
+            patch::molynx_creatures::log("screen: %dx%d, depth buffer %u bit, row %d%s", dwWidth, dwHeight,
+                                         (unsigned) dwMipMapCount, known ? (int) got.lPitch : -1, refuse ? ", refused" : "");
+            if (refuse) {
+                (*p_f275_zbufferSurf)->Release();
+                *p_f275_zbufferSurf = NULL;
+                return 0;
+            }
+        }
+"""),
+    ("dk2/MyWindow.cpp",
+     """#include "patches/micro_patches.h"
+""",
+     """#include "patches/micro_patches.h"
+#include "patches/molynx_creatures.h"
+#include <tools/flame_config.h>
+
+extern flame_config::define_flame_option<bool> o_gog_enabled;
+"""),
+    ("dk2/MyWindow.cpp",
+     """        case 1600: w = 1280; h = 1024; return true;
+        }
+        return false;
+""",
+     """        case 1600: w = 1280; h = 1024; return true;
+        }
+        if (w > 1024) { w = 1024; h = 768; return true; }  // 1920x1080 and the like: not the end of the game
+        if (w > 640) { w = 640; h = 480; return true; }
+        return false;
+"""),
+    ("dk2/MyWindow.cpp",
+     "        winCreated = !this->prepareScreenEx(\n",
+     "        winCreated = this->prepareScreenEx(\n"),
+    ("dk2/components/CFrontEndComponent.cpp",
+     """    if (!MyWindow_instance.prepareScreenEx(
+               screenWidth, screenHeight,
+               MyResources_instance.video_settings.display_bitnes,
+               MyResources_instance.video_settings.isWindowed,
+               this->isUseFe3d != 1,
+               this->isUseFe3d == 1
+               )) return 0;
+""",
+     """    while (!MyWindow_instance.prepareScreenEx(
+               screenWidth, screenHeight,
+               MyResources_instance.video_settings.display_bitnes,
+               MyResources_instance.video_settings.isWindowed,
+               this->isUseFe3d != 1,
+               this->isUseFe3d == 1
+               )) {  // menu-res isn't there on this screen: a smaller menu, not the end of the game
+        if (screenWidth > 1024) { screenWidth = 1024; screenHeight = 768; }
+        else if (screenWidth > 640) { screenWidth = 640; screenHeight = 480; }
+        else return 0;
+    }
+"""),
+    ("gog_patch_dll/fake/FakeDirectDraw1.cpp",
+     """    HKEY phkResult;
+    LSTATUS iResult;
+    iResult = RegOpenKeyExA(
+""",
+     """    // the sizes set in flame/config.toml: this renderer scales its picture to the screen, so any size will do
+    for (const std::string &res : {*o_menuRes, *o_gameRes}) {
+        unsigned resWidth = 0, resHeight = 0;
+        if (sscanf(res.c_str(), "%ux%u", &resWidth, &resHeight) != 2 || !resWidth || !resHeight) continue;
+        desc.dwWidth = resWidth;
+        desc.dwHeight = resHeight;
+        cb(&desc, a4);
+    }
+    HKEY phkResult;
+    LSTATUS iResult;
+    iResult = RegOpenKeyExA(
+"""),
+    ("gog_patch_dll/fake/FakeDirectDraw1.cpp",
+     """#include <fake/FakeZBuffer.h>
+""",
+     """#include <fake/FakeZBuffer.h>
+#include <cstdio>
+#include <string>
+#include <tools/flame_config.h>
+
+extern flame_config::define_flame_option<std::string> o_menuRes;
+extern flame_config::define_flame_option<std::string> o_gameRes;
+"""),
+]
 BRIEFING = "dk2/gui/main/single_player/win_mission_briefing.cpp"
 # (file under src/, text, its replacement), each found exactly once
 FLAME_REPLACE = [
@@ -134,7 +245,7 @@ def main(flame: Path) -> None:
         if rel.endswith("win_esc_options.cpp") and ESC_ENTRY not in text and anchor.endswith("// Continue Game\n"):
             text = text.replace(anchor, ESC_ENTRY + anchor, 1)
         path.write_text(text)
-    for rel, old, new in FLAME_REPLACE + LAUNCHER:
+    for rel, old, new in FLAME_REPLACE + LAUNCHER + SCREEN:
         path = src / rel
         text = path.read_text()
         if new in text:
