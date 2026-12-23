@@ -28,6 +28,52 @@ FLAME_EDITS = [
     ("dk2/CWorld.cpp", "        if (v55_bool) {\n",
      ["            if (v68_leaderCreature == nullptr) return;  // Soles: the party spawned no one\n"]),
 ]
+# The Flame launcher: a tester's "why do my settings keep resetting" (2026-12-23).
+#  - "Game Display mode" wrote Screen_Width/Height but read back flame:game-res first, so with game-res set the choice was lost;
+#  - the changes in a folded category were not saved;
+#  - "Default" (or a lost config.toml) turned the mod off: the default list of resource folders did not name it;
+#  - config.toml was emptied before it was written (a crash there loses it), and a file that can't be written was never reported.
+LAUNCHER = [
+    ("patches/welcome_window/welcome_window.cpp",
+     "                _opt._options[op_Screen_Height]->value.int_value = height;\n                gameRes_autoConfigureDk2Options(width, height);\n",
+     "                _opt._options[op_Screen_Height]->value.int_value = height;\n"
+     "                gameRes = std::to_string(width) + \"x\" + std::to_string(height);  // read first, so it has to agree\n"
+     "                gameRes_autoConfigureDk2Options(width, height);\n"),
+    ("patches/welcome_window/options_section.cpp",
+     "        if(!root.isChanged) continue;\n        for(auto& cat : root.categories) {\n            for(auto& o : cat.options) {\n                if(o.value == o.opt->value) continue;\n",
+     "        // every changed value, also those of a category that is folded away (isChanged misses them)\n"
+     "        for(auto& cat : root.categories) {\n            for(auto& o : cat.options) {\n                if(o.value == o.opt->value) continue;\n"),
+    ("patches/alternative_resources.cpp",
+     '    "Quuz_AudioFix;LevelFixes;Quuz_UniqueBatTex"\n',
+     '    "SolesCampaign;MoreCreatures;Quuz_AudioFix;LevelFixes;Quuz_UniqueBatTex"\n'),
+    ("tools/flame_config.cpp",
+     "            std::ofstream fout;\n            fout.open(toml_config_file);\n            fout << config << \"\\n\";\n",
+     "            // into a new file first, so a crash while writing can't lose the settings\n"
+     "            std::string tmp = toml_config_file + \".new\";\n"
+     "            bool ok;\n"
+     "            {\n"
+     "                std::ofstream fout;\n"
+     "                fout.open(tmp);\n"
+     "                fout << config << \"\\n\";\n"
+     "                fout.close();\n"
+     "                ok = !fout.fail();\n"
+     "            }\n"
+     "            if (ok) ok = MoveFileExA(tmp.c_str(), toml_config_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;\n"
+     "            if (!ok) {                              // OneDrive or a virus scanner may hold the file: write it in place\n"
+     "                std::ofstream fout;\n"
+     "                fout.open(toml_config_file);\n"
+     "                fout << config << \"\\n\";\n"
+     "                fout.close();\n"
+     "                ok = !fout.fail();\n"
+     "                DeleteFileA(tmp.c_str());\n"
+     "            }\n"
+     "            static bool told = false;\n"
+     "            if (!ok && !told) {\n"
+     "                told = true;\n"
+     "                MessageBoxA(NULL, \"Flame can't save its settings: flame\\\\config.toml can't be written.\\n\\n\"\n"
+     "                            \"Move the game folder out of Program Files, for example to your Desktop.\", \"DungeonKeeper 2 Flame\", MB_OK | MB_ICONWARNING);\n"
+     "            }\n"),
+]
 BRIEFING = "dk2/gui/main/single_player/win_mission_briefing.cpp"
 # (file under src/, text, its replacement), each found exactly once
 FLAME_REPLACE = [
@@ -88,7 +134,7 @@ def main(flame: Path) -> None:
         if rel.endswith("win_esc_options.cpp") and ESC_ENTRY not in text and anchor.endswith("// Continue Game\n"):
             text = text.replace(anchor, ESC_ENTRY + anchor, 1)
         path.write_text(text)
-    for rel, old, new in FLAME_REPLACE:
+    for rel, old, new in FLAME_REPLACE + LAUNCHER:
         path = src / rel
         text = path.read_text()
         if new in text:
