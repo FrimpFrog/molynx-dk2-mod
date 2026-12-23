@@ -185,6 +185,17 @@ extern flame_config::define_flame_option<std::string> o_menuRes;
 extern flame_config::define_flame_option<std::string> o_gameRes;
 """),
 ]
+# The Skirmish and multiplayer lobby: new creatures a map doesn't mention get its usual number (molynx_creatures.cpp, 3.)
+LOBBY = [
+    ("dk2/button/button_functions.cpp",
+     "    this->loadVariable_data(filePath, Level_data);\n",
+     "    patch::molynx_creatures::lobby_begin(this);\n"
+     "    this->loadVariable_data(filePath, Level_data);\n"
+     "    patch::molynx_creatures::lobby_end(this);\n"),
+    ("dk2/button/button_functions.cpp",
+     '#include "dk2_functions.h"\n',
+     '#include "dk2_functions.h"\n#include "patches/molynx_creatures.h"\n'),
+]
 BRIEFING = "dk2/gui/main/single_player/win_mission_briefing.cpp"
 # (file under src/, text, its replacement), each found exactly once
 FLAME_REPLACE = [
@@ -245,7 +256,7 @@ def main(flame: Path) -> None:
         if rel.endswith("win_esc_options.cpp") and ESC_ENTRY not in text and anchor.endswith("// Continue Game\n"):
             text = text.replace(anchor, ESC_ENTRY + anchor, 1)
         path.write_text(text)
-    for rel, old, new in FLAME_REPLACE + LAUNCHER + SCREEN:
+    for rel, old, new in FLAME_REPLACE + LAUNCHER + SCREEN + LOBBY:
         path = src / rel
         text = path.read_text()
         if new in text:

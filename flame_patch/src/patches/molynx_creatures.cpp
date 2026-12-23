@@ -23,6 +23,11 @@
 //    (type 47 writes into fE93_possessedCreatureInitialGold, 48..50 into fE97_roomRemovalInfos).
 //    Both are replaced: types below 47 use the game's own byte, higher types a table here.
 //
+// 3. The Skirmish and multiplayer lobby: on picking a map (CFrontEndComponent::lobbyMapWasChanged, Flame's own source) it
+//    reads the map's number for every creature a Portal can bring (0x53F600; 0x548E70 per number). A map that doesn't
+//    know the new creatures left them at 0, so none of them ever came through its Portals (tester Impboy, 2026-12-24).
+//    They get the map's usual number now, see lobby_pool.h. The campaign and My Pet Dungeon don't use the lobby: unchanged.
+//
 // Diagnostics: flame\molynx.log (the slot table when it changes); a watchdog that writes every
 // thread's stack to flame\StackInfo when the game window stops responding for 12 s; Ctrl+Shift+F12
 // writes the same at any time.
@@ -40,6 +45,7 @@
 #include <vector>
 #include "patches/molynx_creatures.h"
 #include "patches/portal_slots.h"
+#include "patches/lobby_pool.h"
 #include "patches/arrivals.h"
 #include "tools/bug_hunter.h"
 
@@ -124,6 +130,15 @@ namespace {
         return 9 * type;
     }
 
+    // ------------------------------------------------------------------ 3. the lobby's creature numbers
+    constexpr uintptr_t FE_ROWS = 0x30CB3, FE_TYPES = 0x30CCB, FE_COUNT = 0x30CEF;   // CFrontEndComponent
+    std::vector<bool> g_mentioned;      // rows the map gave a number
+
+    void __fastcall lobbySet(uint8_t *front, void *, int kind, uint32_t row, uint32_t number) {   // 0x548E70
+        ((void (__thiscall *)(void *, int, uint32_t, uint32_t)) 0x00548E70)(front, kind, row, number);
+        if (kind == 0 && row < g_mentioned.size()) g_mentioned[row] = true;
+    }
+
     // ------------------------------------------------------------------ patching
     bool write(uintptr_t at, const std::vector<uint8_t> &expect, const std::vector<uint8_t> &bytes,
                const char *what) {
@@ -165,6 +180,7 @@ namespace {
         ok += write(0x004C0480, {0x8B, 0x44, 0x24, 0x04, 0x33, 0xD2}, rel32(0xE9, 0x004C0480, (void *) getSeen, 5), "sub_4C0480 (get seen)");
         ok += write(0x004C04A0, {0x8B, 0x44, 0x24, 0x04, 0x25}, rel32(0xE9, 0x004C04A0, (void *) setSeen, 5), "fun_4C04A0 (set seen)");
         patch::molynx_creatures::log("creature types beyond 46: %d of 7 patches applied", ok);
+        write(0x0053F7B6, rel32(0xE8, 0x0053F7B6, (void *) 0x00548E70, 5), rel32(0xE8, 0x0053F7B6, (void *) lobbySet, 5), "lobby number");
     }
 
     // ------------------------------------------------------------------ diagnostics
@@ -229,6 +245,18 @@ void patch::molynx_creatures::log(const char *format, ...) {
     va_end(args);
     fputc('\n', f);
     fclose(f);
+}
+
+void patch::molynx_creatures::lobby_begin(void *frontEnd) {
+    g_mentioned.assign(*(uint32_t *) ((uint8_t *) frontEnd + FE_COUNT), false);
+}
+
+void patch::molynx_creatures::lobby_end(void *frontEnd) {
+    uint8_t *front = (uint8_t *) frontEnd;
+    uint8_t *rows = *(uint8_t **) (front + FE_ROWS), *types = *(uint8_t **) (front + FE_TYPES);
+    if (!rows || !types) return;
+    int filled = soles_pool::fill(types, rows, *(uint32_t *) (front + FE_COUNT), g_mentioned);
+    if (filled) log("lobby: %d new creatures this map doesn't mention may come through its Portals", filled);
 }
 
 void patch::molynx_creatures::init() {
