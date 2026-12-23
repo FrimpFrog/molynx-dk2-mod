@@ -9,6 +9,8 @@
 namespace patch::molynx_creatures {
     void init();
     void log(const char *format, ...);
+    void lobby_begin(void *frontEnd);   // around the lobby's reading of a map's creature numbers
+    void lobby_end(void *frontEnd);
 }
 
 #endif // FLAME_MOLYNX_CREATURES_H
