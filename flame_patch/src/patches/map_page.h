@@ -28,5 +28,7 @@ namespace patch::map_page {
     int __cdecl briefing_main(dk2::CButton *btn, dk2::CFrontEndComponent *front);   // for CButton_render_53A280, param 2
     int __cdecl briefing_sub(dk2::CButton *btn, dk2::CFrontEndComponent *front);    //                            param 3
     int __cdecl briefing_heading(dk2::CButton *btn, dk2::CFrontEndComponent *front);   // for CButton_render_532350
+    // The glowing entries of the lobbies, Game Settings and the option pages: their font (1..9) at the menu's size
+    int entry_font(dk2::CFrontEndComponent *front, int window, int asked);
     dk2::CListBox *__cdecl pick(dk2::CListBox *list, dk2::CFrontEndComponent *front);   // for CListBox_sub_530440
 }
