@@ -46,6 +46,22 @@ LAUNCHER = [
     ("patches/alternative_resources.cpp",
      '    "Quuz_AudioFix;LevelFixes;Quuz_UniqueBatTex"\n',
      '    "SolesCampaign;MoreCreatures;Quuz_AudioFix;LevelFixes;Quuz_UniqueBatTex"\n'),
+    # A config.toml that names [registry.configuration.video] without [registry] (the testers' one did) could never be saved:
+    # toml11 calls the missing headers "implicit" and refuses to write a value into them. Found 2026-12-24 in the running game.
+    ("tools/flame_config.cpp",
+     "bool saveGameProgress_impl(toml_value &&root) {\n",
+     "void writeAllHeaders(toml_value &value) {\n"
+     "    if (!value.is_table()) return;\n"
+     "    if (value.as_table_fmt().fmt == toml::table_format::implicit) value.as_table_fmt().fmt = toml::table_format::multiline;\n"
+     "    for (auto &e : value.as_table()) writeAllHeaders(e.second);\n"
+     "}\n\n"
+     "bool saveGameProgress_impl(toml_value &&root) {\n"),
+    ("tools/flame_config.cpp",
+     "        auto config = toml::format<toml_type_config>(root);\n",
+     "        writeAllHeaders(root);\n        auto config = toml::format<toml_type_config>(root);\n"),
+    ("tools/flame_config.cpp",
+     "        auto config = toml::format<toml_type_config>(copy);\n",
+     "        writeAllHeaders(copy);\n        auto config = toml::format<toml_type_config>(copy);\n"),
     ("tools/flame_config.cpp",
      "            std::ofstream fout;\n            fout.open(toml_config_file);\n            fout << config << \"\\n\";\n",
      "            // into a new file first, so a crash while writing can't lose the settings\n"
@@ -201,6 +217,10 @@ BRIEFING = "dk2/gui/main/single_player/win_mission_briefing.cpp"
 FLAME_REPLACE = [
     ("dk2/gui/main/win_main.cpp", '#include "main_layout.h"\n', '#include "main_layout.h"\n#include "patches/menu_logo.h"\n'),
     ("dk2/gui/main/win_main.cpp", "NULL, dk2::CButton_render_5367D0, NULL,", "NULL, (void *) patch::menu_logo::render, NULL,"),
+    # the small glowing entries ("Kick Player", "Change map", "High", ...): their font at the menu's size
+    ("dk2/gui/button_render.cpp", "#include <patches/micro_patches.h>\n", "#include <patches/micro_patches.h>\n#include <patches/map_page.h>\n"),
+    ("dk2/gui/button_render.cpp", "    switch (a4_fontTy) {\n", "    switch (patch::map_page::entry_font(this, a2_wndId, a4_fontTy)) {\n"),
+    ("dk2/gui/button_render.cpp", "    switch (a5_font) {\n", "    switch (patch::map_page::entry_font(this, a2_bufElementsCount, a5_font)) {\n"),
     # Map Select pages (Skirmish, Multiplayer): the same renderers, scaled to the screen (map_page.h)
 ] + [r for page, rows, card in (("single_player/win_skirmish_map_select", "5410C0", "540600"), ("multiplayer/win_map_select", "540BC0", "540220"))
      for f in [f"dk2/gui/main/{page}.cpp"] for kind in ["skirmish" if rows == "5410C0" else "multi"] for r in [

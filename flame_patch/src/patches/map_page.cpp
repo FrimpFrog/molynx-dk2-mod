@@ -19,6 +19,7 @@
 #include <dk2/button/CListBox.h>
 #include <dk2/button/CVerticalSlider.h>
 #include <dk2/components/CFrontEndComponent.h>
+#include <dk2/gui/CWindow.h>
 #include <dk2/text/render/FontObj.h>
 #include <dk2/text/render/MyTextRenderer.h>
 #include <dk2/MySurface.h>
@@ -39,12 +40,12 @@ namespace {
     typedef int (__cdecl *render_fn)(dk2::CButton *btn, dk2::CFrontEndComponent *front);
     typedef uint32_t *(__cdecl *header_fn)(dk2::FontObj *font, dk2::CButton *btn, dk2::CFrontEndComponent *front);
 
-    const copy_fn gameCopy = (copy_fn) 0x0052CF90;
-    const text_fn gameText = (text_fn) 0x0062CAE0;
+    copy_fn gameCopy = (copy_fn) 0x0052CF90;
+    text_fn gameText = (text_fn) 0x0062CAE0;
     const text_fn gameMeasure = (text_fn) 0x0062CD80;        // the same, without drawing
-    const blt_fn gameBlt = (blt_fn) 0x005B57F0;
-    const unlock_fn gameUnlock = (unlock_fn) 0x005B5C90;
-    const lock_fn gameLock = (lock_fn) 0x005B5BE0;
+    blt_fn gameBlt = (blt_fn) 0x005B57F0;
+    unlock_fn gameUnlock = (unlock_fn) 0x005B5C90;
+    lock_fn gameLock = (lock_fn) 0x005B5BE0;
     const header_fn gameHeader = (header_fn) 0x005323B0;
     uintptr_t g_slider = 0;                                  // the game's scroll bar renderer, behind our jump
     bool g_ready = false;
@@ -175,7 +176,8 @@ namespace {
                               {18, &dk2::g_FontObj5_instance}, {20, &dk2::g_FontObj6_instance}, {24, &dk2::g_FontObj7_instance},
                               {28, &dk2::g_FontObj8_instance}, {36, &dk2::g_FontObj9_instance}};
         float want = 0;
-        for (const Size &z : sizes) if (z.font == asked) want = z.points * s * 1.08f;
+        for (const Size &z : sizes)                          // or a copy of it with another colour
+            if (z.font == asked || (asked->font && z.font->font == asked->font)) want = z.points * s * 1.08f;
         dk2::FontObj *best = below ? nullptr : asked;
         for (const Size &z : sizes) {
             if (z.font == below) break;
@@ -461,6 +463,206 @@ namespace {
     }
 }
 
+// ---- every other menu page: Load Game, the Skirmish and Multiplayer lobbies, Game Settings, the option pages ... ----
+// One place draws every element of a page (0x0052BC0F, CGuiManager's render loop). For the elements listed below the menu
+// pretends to be 640x480 while the element draws, and the five drawing functions it uses scale what it asks for. So every
+// picture, text, clip box and slider marker lands where the element's box really is on the screen.
+namespace {
+    typedef int (__cdecl *clip_fn)(dk2::AABB *box);
+    clip_fn gameClip = (clip_fn) 0x005B35B0;
+
+    struct Page { bool on = false; float sx = 1, sy = 1; int fromY = 0, toY = 0; };      // y: toY + (y - fromY) * sy
+    Page g_page;
+    struct RealSize { RealSize() : was(g_page) { g_page.on = false; } ~RealSize() { g_page = was; } Page was; };
+
+    int pageX(int x) { return (int) std::lround(x * g_page.sx); }
+    int pageY(int y) { return g_page.toY + (int) std::lround((y - g_page.fromY) * g_page.sy); }
+    dk2::AABB pageBox(const dk2::AABB &b) { return dk2::AABB{pageX(b.minX), pageY(b.minY), pageX(b.maxX), pageY(b.maxY)}; }
+
+    int *__stdcall pageCopy(int *st, dk2::MySurface *dst, int x, int y, dk2::MySurface *src, dk2::AABB *area, int flags) {
+        if (!g_page.on) return gameCopy(st, dst, x, y, src, area, flags);
+        float sx = g_page.sx, sy = g_page.sy;
+        x = pageX(x); y = pageY(y);
+        RealSize real;
+        if (!area) return drawScaled(st, dst, x, y, src, sx, sy, flags);
+        if (!isArgb(*src) || area->minX < 0 || area->minY < 0 || area->maxX > (int) src->size.w || area->maxY > (int) src->size.h
+            || area->maxX <= area->minX || area->maxY <= area->minY) return gameCopy(st, dst, x, y, src, area, flags);
+        dk2::MySurface part = *src;
+        part.lpSurface = (uint8_t *) src->lpSurface + (ptrdiff_t) area->minY * src->lPitch + (ptrdiff_t) area->minX * 4;
+        part.size.w = area->maxX - area->minX; part.size.h = area->maxY - area->minY;
+        return drawScaled(st, dst, x, y, &part, sx, sy, flags);
+    }
+
+    int *__fastcall pageText(void *self, void *, int *st, dk2::AABB *area, uint8_t *str, dk2::FontObj *font, uint32_t *opt) {
+        if (!g_page.on) return gameText(self, st, area, str, font, opt);
+        dk2::AABB r = pageBox(*area);
+        dk2::FontObj *big = fontFor(font, g_page.sy < g_page.sx ? g_page.sy : g_page.sx);
+        RealSize real;
+        if (big == font) return gameText(self, st, &r, str, font, opt);
+        Recolor color(big, font);
+        return gameText(self, st, &r, str, big, opt);
+    }
+
+    int __cdecl pageClip(dk2::AABB *box) {
+        if (!g_page.on || !box) return gameClip(box);
+        dk2::AABB r = pageBox(*box);
+        return gameClip(&r);
+    }
+
+    HRESULT __cdecl pageUnlock(dk2::MyDdSurfaceEx *s) {      // the marker of a slider: unlock, copy, lock. See unlockHook
+        return g_page.on && screenIs32(dk2::CFrontEndComponent_instance.surf65_btnRenderOut) ? 0 : gameUnlock(s);
+    }
+    int *__cdecl pageLock(int *st, dk2::MyDdSurfaceEx *s, void **px) {
+        if (!g_page.on || !screenIs32(dk2::CFrontEndComponent_instance.surf65_btnRenderOut)) return gameLock(st, s, px);
+        *st = 0;
+        return st;
+    }
+    int *__cdecl pageBlt(int *st, dk2::MyDdSurfaceEx *dst, uint32_t x, uint32_t y, dk2::MyDdSurfaceEx *src, dk2::AABB *area, int flags) {
+        const dk2::MySurface &screen = dk2::CFrontEndComponent_instance.surf65_btnRenderOut;
+        if (!g_page.on || !screenIs32(screen)) return gameBlt(st, dst, x, y, src, area, flags);
+        int px = pageX((int) x), py = pageY((int) y);
+        float sx = g_page.sx, sy = g_page.sy;
+        RealSize real;
+        *st = 0;
+        if (!readBack(src)) return st;
+        int x0 = area ? area->minX : 0, y0 = area ? area->minY : 0, w = area ? area->maxX - x0 : g_readW, h = area ? area->maxY - y0 : g_readH;
+        if (x0 < 0 || x0 >= g_readW) x0 = 0;
+        if (y0 < 0 || y0 >= g_readH) y0 = 0;
+        if (w > g_readW - x0) w = g_readW - x0;
+        if (h > g_readH - y0) h = g_readH - y0;
+        if (w < 1 || h < 1) return st;
+        if (x0) {                                            // paint() starts at column 0
+            for (int r = 0; r < h; r++) memmove(&g_read[(size_t) (y0 + r) * g_readW], &g_read[(size_t) (y0 + r) * g_readW + x0], (size_t) w * 4);
+        }
+        float tw = w * sx, th = h * sy;
+        ptrdiff_t shot = (uint8_t *) src - ((uint8_t *) &dk2::CFrontEndComponent_instance + 0x30E68);
+        if (shot == 0 || shot == 0x50) { tw = 162 * sx; th = 126 * sy; }      // the level's two pictures (Obj_Shots) may be any size
+        paint(screen, px, py, (int) std::lround(tw), (int) std::lround(th), y0, w, h);
+        return st;
+    }
+
+    // The elements that draw at 640x480 places. The rest already looks right: titles, glowing entries, the two map pages,
+    // the briefing (all three handled elsewhere), the text fields.
+    void *bare(void *fn) {                                   // a page's layout names the game's functions through "jmp [import]"
+        for (int i = 0; i < 4 && *(const uint16_t *) fn == 0x25FF; i++) fn = **(void ***) ((uint8_t *) fn + 2);
+        return fn;
+    }
+
+    bool drawsSmall(void *fn, bool &list) {
+        static void *const LISTS[] = {
+            (void *) dk2::CListBox_LoadGame_SaveList_render, (void *) dk2::CListBox_render_54BE30, (void *) dk2::CListBox_renderTableStr,
+            (void *) dk2::CListBox_sub_54EA90,
+        };
+        static void *const OTHERS[] = {
+            (void *) dk2::Button_playersRenderTick, (void *) dk2::CButton_render_545C80, (void *) dk2::CButton_render_53F8B0,
+            (void *) dk2::CButton_render_544FA0, (void *) dk2::CButton_render_54E8E0, (void *) dk2::CButton_render_546400,
+            (void *) dk2::CButton_render_54ABB0, (void *) dk2::CButton_render_54A710, (void *) dk2::CButton_render_54A8A0,
+            (void *) dk2::CButton_render_54AA50, (void *) dk2::CButton_render_550D90, (void *) dk2::CVerticalSlider_550A10,
+            (void *) dk2::CVerticalSlider_550420, (void *) dk2::CVerticalSlider_render_551820, (void *) dk2::CVerticalSlider_551BA0,
+            (void *) dk2::CVerticalSlider_5520A0, (void *) dk2::CButton_render_54CE00, (void *) dk2::CButton_render_53C070,
+            (void *) dk2::CButton_render_53C120, (void *) dk2::CButton_render_536190, (void *) dk2::CTextBox_renderTableBackground_541980,
+            (void *) dk2::CTextBox_render_54E740, (void *) dk2::CButton_render_54CEC0, (void *) dk2::Button_renderPlayername,
+            (void *) dk2::CButton_render_546150, (void *) dk2::CButton_render_5322F0, (void *) dk2::CButton_render_532310,
+            (void *) dk2::CButton_render_532330, (void *) dk2::CButton_render_532350,
+            // Mission Debriefing: its pictures covered the texts, since the mod's are bigger than the game's 162x126
+            (void *) dk2::CButton_render_53A280, (void *) dk2::CButton_render_53CAF0, (void *) dk2::CButton_render_53D270,
+            (void *) dk2::CButton_render_53D550,
+        };
+        list = false;
+        fn = bare(fn);
+        for (void *f : OTHERS) if (bare(f) == fn) return true;
+        for (void *f : LISTS) if (bare(f) == fn) return list = true;
+        return false;
+    }
+
+    // A list's rows are itemHeight pixels high, for its clicks as well as for its drawing (Flame's table: 19 at 640x480).
+    // Between two frames the list keeps the scaled height, so the mouse meets the rows that are on the screen.
+    struct ListRow { dk2::CListBox *list; int plain, scaled; };
+    ListRow g_listRows[16];
+    int g_nextRow = 0;
+    ListRow &rowOf(dk2::CListBox *list, float sy) {
+        for (ListRow &r : g_listRows) if (r.list == list) {
+            if (list->itemHeight != r.scaled) r.plain = list->itemHeight;                      // a new list, or a new page
+            r.scaled = (int) std::lround(r.plain * sy);
+            return r;
+        }
+        ListRow &r = g_listRows[g_nextRow++ % 16];
+        r = {list, list->itemHeight, (int) std::lround(list->itemHeight * sy)};
+        return r;
+    }
+
+    int __cdecl drawElement(dk2::CButton *btn, dk2::CFrontEndComponent *front) {
+        void *fn = (void *) btn->f24_renderFun;
+        if (!fn) return ((int (__thiscall *)(void *, void *, void *)) (*(void ***) btn)[1])(btn, btn, front);
+        bool list = false;
+        Scaling s;
+        bool briefing = btn->f51_pWindow && btn->f51_pWindow->f40_id == 7;                  // has its own renderers above
+        if (front != &dk2::CFrontEndComponent_instance || g_page.on || briefing || !drawsSmall(fn, list) || !scaling(front, s))
+            return ((render_fn) fn)(btn, front);
+        Page page;
+        page.on = true; page.sx = s.sx; page.sy = s.sy;
+        ListRow *row = nullptr;
+        if (list && ((dk2::CListBox *) btn)->itemHeight > 0) {
+            row = &rowOf((dk2::CListBox *) btn, s.sy);
+            page.toY = screenBox(btn, front).minY;
+            page.sy = (float) row->scaled / (float) row->plain;
+        }
+        auto &gui = front->cgui_manager;
+        auto w = gui.width, h = gui.height;
+        gui.width = 640; gui.height = 480;
+        if (row) { page.fromY = screenBox(btn, front).minY; row->list->itemHeight = row->plain; }
+        g_page = page;
+        int r = ((render_fn) fn)(btn, front);
+        g_page = Page();
+        gui.width = w; gui.height = h;
+        if (row) row->list->itemHeight = row->scaled;
+        return r;
+    }
+
+    struct Entry { uintptr_t at; int size; uint8_t bytes[8]; void *hook; void **game; };
+    bool hookPages() {
+        const Entry ENTRIES[] = {
+            {0x0052CF90, 5, {0x83, 0xEC, 0x4C, 0x53, 0x55}, (void *) pageCopy, (void **) &gameCopy},
+            {0x0062CAE0, 6, {0x81, 0xEC, 0x3C, 0x03, 0x00, 0x00}, (void *) pageText, (void **) &gameText},
+            {0x005B35B0, 7, {0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x20}, (void *) pageClip, (void **) &gameClip},
+            {0x005B57F0, 5, {0x83, 0xEC, 0x3C, 0x53, 0x55}, (void *) pageBlt, (void **) &gameBlt},
+            {0x005B5C90, 6, {0x8B, 0x44, 0x24, 0x04, 0x6A, 0x00}, (void *) pageUnlock, (void **) &gameUnlock},
+            {0x005B5BE0, 8, {0x83, 0xEC, 0x6C, 0xA0, 0xF4, 0xD3, 0x79, 0x00}, (void *) pageLock, (void **) &gameLock},
+        };
+        // 0052BC0F: mov eax,[esi+28h] / test / je / push ebx / push esi / call eax / add esp,8 / jmp / mov edx,[esi] / push ebx /
+        // push esi / mov ecx,esi / call [edx+4]  ->  push ebx / push esi / call drawElement / add esp,8 / jmp on
+        const uint8_t LOOP[25] = {0x8B, 0x46, 0x28, 0x85, 0xC0, 0x74, 0x09, 0x53, 0x56, 0xFF, 0xD0, 0x83, 0xC4, 0x08, 0xEB, 0x09,
+                                  0x8B, 0x16, 0x53, 0x56, 0x8B, 0xCE, 0xFF, 0x52, 0x04};
+        uint8_t *const loop = (uint8_t *) 0x0052BC0F;
+        if (memcmp(loop, LOOP, sizeof(LOOP)) != 0) { mc::log("menu pages: NOT patched, 0052BC0F differs"); return false; }
+        for (const Entry &e : ENTRIES)
+            if (memcmp((const void *) e.at, e.bytes, e.size) != 0) { mc::log("menu pages: NOT patched, %08X differs", (unsigned) e.at); return false; }
+        uint8_t *room = (uint8_t *) VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!room) { mc::log("menu pages: NOT patched (memory)"); return false; }
+        DWORD old;
+        for (const Entry &e : ENTRIES) {
+            memcpy(room, e.bytes, e.size);
+            room[e.size] = 0xE9;
+            *(uint32_t *) (room + e.size + 1) = (uint32_t) (e.at + e.size - ((uintptr_t) room + e.size + 5));
+            VirtualProtect((void *) e.at, 8, PAGE_EXECUTE_READWRITE, &old);
+            *e.game = room;
+            *(uint8_t *) e.at = 0xE9;
+            *(uint32_t *) (e.at + 1) = (uint32_t) ((uintptr_t) e.hook - (e.at + 5));
+            VirtualProtect((void *) e.at, 8, old, &old);
+            room += 32;
+        }
+        VirtualProtect(loop, sizeof(LOOP), PAGE_EXECUTE_READWRITE, &old);
+        const uint8_t head[3] = {0x53, 0x56, 0xE8}, tail[5] = {0x83, 0xC4, 0x08, 0xEB, 0x0C};
+        memcpy(loop, head, 3);
+        *(uint32_t *) (loop + 3) = (uint32_t) ((uintptr_t) drawElement - ((uintptr_t) loop + 7));
+        memcpy(loop + 7, tail, 5);                           // ends at +12; the loop goes on at +25
+        *(loop + 11) = 25 - 12;
+        VirtualProtect(loop, sizeof(LOOP), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
+        return true;
+    }
+}
+
 int __cdecl patch::map_page::briefing_main(dk2::CButton *btn, dk2::CFrontEndComponent *front) { return half(btn, front, 0); }
 int __cdecl patch::map_page::briefing_sub(dk2::CButton *btn, dk2::CFrontEndComponent *front) { return half(btn, front, 1); }
 
@@ -470,6 +672,20 @@ int __cdecl patch::map_page::briefing_heading(dk2::CButton *btn, dk2::CFrontEndC
     Recolor color(font, asked);
     gameHeader(font, btn, front);
     return 1;
+}
+
+int patch::map_page::entry_font(dk2::CFrontEndComponent *front, int window, int asked) {
+    switch (window) {                                        // MWID_...: the big menus keep their size
+    case 9: case 10: case 11: case 15: case 16: case 17: case 32: case 35: case 39: break;
+    default: return asked;
+    }
+    dk2::FontObj *const fonts[] = {&dk2::g_FontObj2_instance, &dk2::g_FontObj3_instance, &dk2::g_FontObj4_instance, &dk2::g_FontObj5_instance,
+                                   &dk2::g_FontObj6_instance, &dk2::g_FontObj7_instance, &dk2::g_FontObj8_instance, &dk2::g_FontObj9_instance};
+    Scaling s;
+    if (asked < 2 || asked > 9 || !scaling(front, s)) return asked;
+    dk2::FontObj *font = fontFor(fonts[asked - 2], s.sy < s.sx ? s.sy : s.sx);
+    for (int i = 0; i < 8; i++) if (fonts[i] == font) return i + 2;
+    return asked;
 }
 
 int __cdecl patch::map_page::table(dk2::CButton *btn, dk2::CFrontEndComponent *front) {
@@ -546,5 +762,6 @@ void patch::map_page::init() {
     VirtualProtect((void *) PATCHED, PATCHED_SIZE, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *) PATCHED, PATCHED_SIZE);
     g_ready = true;
+    if (hookPages()) mc::log("menu pages: patched (every page draws at the menu's real size)");
     mc::log("map page: patched (scroll bar, map table, %d calls)", (int) (sizeof(SITES) / sizeof(SITES[0])));
 }
