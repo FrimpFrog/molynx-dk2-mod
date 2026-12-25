@@ -7,7 +7,8 @@
 // Without the mod's KeeperSpells data (ids 12 and 15) nothing here ever triggers.
 //
 // Bribe     Target: one hero (a creature of the Good player) in reach of the cast rule (own land).
-//           Cost: 200 x level^2 GOLD, paid only when the bribe works (the record's mana is 0).
+//           Cost: 200 x level^2 GOLD x (1 + heroes this keeper has already bought on this level), paid only when the
+//           bribe works, never any mana (the record's mana is 0). Coins spill from the hero as he is paid.
 //           The hero changes owner for good through the game's own conversion (the Mesmerise shot's
 //           process, shot process type 24 -> CCreature::fun_48D050), the Turncoat shot and effect play.
 //           Shares its cooldown with Turncoat (both validators look at the other's last cast).
@@ -60,6 +61,7 @@ namespace {
     constexpr uint8_t PROCESS_RAISE_DEAD = 18;
     constexpr uint32_t RESURRECT_MARK = 1;      // shotData2 of Resurrect's record (Raise Dead shot 40, type 18)
     constexpr int32_t BRIBE_GOLD_PER_LEVEL_SQ = 200;
+    constexpr uint32_t EFFECT_BRIBE_COINS = 32;  // Effects: "Gold From Hand"
     constexpr uint32_t EFFECT_RESURRECT = 187;  // Effects: "Special Resurrect Creature"
 
     // ------------------------------------------------------------------ layouts
@@ -222,9 +224,20 @@ namespace {
         }
     }
 
-    int32_t bribeCost(uint8_t *c) {
+    // heroes each keeper has bought on this level (by player tag); written only by the Bribe shot, like g_bribedParties
+    struct Bought { uint16_t player; int32_t count; };
+    std::vector<Bought> g_bought;
+    int32_t &boughtBy(void *player) {
+        uint16_t tag = at<uint16_t>((uint8_t *) player, PLAYER_TAG);
+        for (Bought &b : g_bought)
+            if (b.player == tag) return b.count;
+        g_bought.push_back({tag, 0});
+        return g_bought.back().count;
+    }
+
+    int32_t bribeCost(void *player, uint8_t *c) {
         int32_t level = c[LEVEL] ? c[LEVEL] : 1;
-        return BRIBE_GOLD_PER_LEVEL_SQ * level * level;
+        return BRIBE_GOLD_PER_LEVEL_SQ * level * level * (1 + boughtBy(player));
     }
 
     // null = fine, otherwise why not
@@ -236,7 +249,7 @@ namespace {
         if (at<uint32_t>(rec, REC_FLAGS) & RF_IMMUNE_TO_TURNCOAT) return "immune (lord or boss)";
         if (at<uint32_t>(c, FLAGS1) & (F1_IN_HAND | F1_POSSESSED | F1_LEAVING | F1_DYING)) return "busy or dying";
         if (partyBribed(c[PARTY])) return "this party was bribed already";
-        if (playerMoney(player) < bribeCost(c)) return "not enough gold";
+        if (playerMoney(player) < bribeCost(player, c)) return "not enough gold";
         return nullptr;
     }
 
@@ -317,6 +330,7 @@ namespace {
     // the level-start event: nothing from the old world may survive
     void resetLevelState() {
         g_bribedParties.clear();
+        g_bought.clear();
         g_doneShots.clear();
         g_paid.clear();
     }
@@ -448,7 +462,7 @@ namespace {
         }
         purgeBribedParties();
         if (const char *why = bribeRefusal(payer, c)) { mc::log("Bribe: at the moment of the shot: %s", why); return 0; }
-        int32_t cost = bribeCost(c);
+        int32_t cost = bribeCost(payer, c);
         uint8_t party = c[PARTY];
         uint16_t before = at<uint16_t>(c, OWNER);
         uint8_t level = c[LEVEL], type = c[0x36F];
@@ -456,9 +470,14 @@ namespace {
         if (at<uint16_t>(c, OWNER) == before) { mc::log("Bribe: creature %u did not change sides", (unsigned) at<uint16_t>(c, TAG)); return 0; }
         int32_t paid = payGold(payer, cost);
         if (paid != cost) mc::log("Bribe: WARNING keeper %u was charged %d gold, not %d", (unsigned) owner, (int) paid, (int) cost);
+        ++boughtBy(payer);
         if (party != 0xFF) g_bribedParties.push_back(party);
-        mc::log("Bribe: keeper %u bought creature %u (type %u, level %u) for %d gold, party %u closed", (unsigned) owner,
-                (unsigned) at<uint16_t>(c, TAG), (unsigned) type, (unsigned) level, (int) cost, (unsigned) party);
+        uint16_t facing = 0;
+        uint32_t handle = 0xFFFFFFFF;
+        int32_t over[3] = {at<int32_t>(c, POS), at<int32_t>(c, POS + 4), at<int32_t>(c, POS + 8) + 0xC00};   // at his hands
+        ((effect_fn) vtable(world())[0x38C / 4])(world(), EFFECT_BRIBE_COINS, owner, over, &facing, &handle);
+        mc::log("Bribe: keeper %u bought creature %u (type %u, level %u) for %d gold (number %d on this level), party %u closed", (unsigned) owner,
+                (unsigned) at<uint16_t>(c, TAG), (unsigned) type, (unsigned) level, (int) cost, (int) boughtBy(payer), (unsigned) party);
         return 0;
     }
 
