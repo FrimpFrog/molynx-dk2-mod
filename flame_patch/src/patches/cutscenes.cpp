@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include "dk2_functions.h"
+#include <gog_globals.h>
 #include "patches/alternative_resources.h"
 #include "patches/molynx_creatures.h"
 
@@ -22,13 +23,20 @@ namespace {
     namespace mc = patch::molynx_creatures;
     constexpr uintptr_t OPEN_SITE = 0x005A8F80, OPEN_FN = 0x005A7A80, DRAW_SITE = 0x005A8C57, DRAW_FN = 0x005A9050;
     constexpr uint32_t DOUBLE_BUFFERED = 0x8000000, STRAIGHT_TO_SCREEN = 0x400;     // bits of the settings' flags, +04
+    constexpr uint32_t VIDEO_FORMATS = 0x2 | 0x4;     // bits of the settings' allowed ways, +08: YUY2 copy, YUY2 overlay
 
     typedef void *(__cdecl *open_fn)(const char *path, void *window, void *settings);
     typedef uint32_t (__fastcall *draw_fn)(uint8_t *film);
 
     void *__cdecl openFilm(const char *path, void *window, void *settings) {
-        // straight to the screen a picture can't be enlarged, and one that is too wide runs over: make it apart, then copy it
-        *(uint32_t *) ((uint8_t *) settings + 4) &= ~STRAIGHT_TO_SCREEN;
+        // Flame's other renderer ([gog] enabled) has its own way for films, and refuses the surface that the other way needs.
+        if (!gog::orig::pIDirectDraw4) {
+            // straight to the screen a picture can't be enlarged, and one that is too wide runs over: make it apart, then copy it
+            *(uint32_t *) ((uint8_t *) settings + 4) &= ~STRAIGHT_TO_SCREEN;
+            // and in plain colour: where ddraw says it can copy YUY2 (DDrawCompat, which GOG's copy ships, does) the library would
+            // write YUY2 pictures instead, and they come out green and pink at half the width
+            *(uint32_t *) ((uint8_t *) settings + 8) &= ~VIDEO_FORMATS;
+        }
         const char *name = path;
         for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') name = p + 1;
         char own[MAX_PATH], wanted[MAX_PATH];
@@ -55,13 +63,16 @@ namespace {
         d.dwSize = sizeof d;
         if (surf && width > 0 && height > 0 && SUCCEEDED(surf->GetSurfaceDesc(&d)) && d.dwWidth && d.dwHeight) {
             if (width < height) width *= 2;
-            int sw = (int) d.dwWidth, sh = (int) d.dwHeight, w = sw, h = (int) ((int64_t) sw * height / width);
+            int sw = (int) d.dwWidth, sh = (int) d.dwHeight;
+            int w = sw, h = (int) ((int64_t) sw * height / width);
             if (h > sh) { h = sh; w = (int) ((int64_t) sh * width / height); }
             int *box = (int *) (film + 0x0C);
             box[0] = w;
             box[1] = h;
             box[2] = (sw - w) / 2;
             box[3] = (sh - h) / 2;
+            if (gog::orig::pIDirectDrawSurface4_640x480)     // that renderer copies a film into this one first, then over the whole screen
+                for (int i = 0; i < 4; i++) box[i] = (int) ((int64_t) box[i] * (i & 1 ? 480 : 640) / (i & 1 ? sh : sw));
         }
         return ((draw_fn) DRAW_FN)(film);
     }
