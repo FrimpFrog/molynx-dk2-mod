@@ -30,7 +30,17 @@
 //    game removes a dead creature, with no body, death sound or effects (LeaveNoTrace).
 //    Never through the Portal (the Elder's record has no Portal flag).
 //
+// 4. Time Slow (creature spell 49, the Time Mage's). The slow walk is the game's own (shot
+//    process type 4: a third of the speed for 4 s) and the clock on the floor is the shot's hit
+//    effect, both plain data. This patch adds what the data cannot say: the slowed creature also
+//    acts at half its rate (its recharges and the instances it runs: the game's own per-creature
+//    rate, +0x3AF + +0x3B3, whose second half every tick works out afresh); while the mage winds
+//    the spell up a clock (effect 417) turns backwards under him; and the clock of the hit (effect
+//    416) follows the slowed creature instead of staying where it was hit.
+//
 // Hooks (address: expected bytes -> new bytes)
+//   0x0069E894              shot process type 4 (speed, 0x004AE000) -> shotSpeed
+//   0x0043BFF7              E8 84 8E FF FF (call CEffect::fun_434E80, once a picture) -> effectFrame
 //   0x0045CCBD, 0x0045CCEB  E8 rel32 (call CCreature::fun_48C800, "spell ready") inside
 //                           CCreature::fun_45CB00, the fight AI's spell choice -> aiSpellReady
 //   0x006E432E/4B/68        instance table callbacks for instances 14, 15, 16 (the creature-spell
@@ -52,7 +62,7 @@ namespace {
     namespace mc = patch::molynx_creatures;
 
     // ------------------------------------------------------------------ ids and tuning
-    constexpr uint8_t SP_CHARGE = 44, SP_SHOVE = 45, SP_BELL = 46;    // CreatureSpells ids (mod data)
+    constexpr uint8_t SP_CHARGE = 44, SP_SHOVE = 45, SP_BELL = 46, SP_TIME_SLOW = 49;    // CreatureSpells ids (mod data)
     constexpr uint8_t T_GOBLIN = 7, T_ELDER_GOBLIN = 56;               // Creatures ids (Flame entities_type.h: Goblin 7)
     constexpr int32_t TILE = 4096;                                      // world units per tile
     constexpr int32_t BELL_TRIGGER = 4 * TILE, BELL_REVEAL = 3 * TILE;
@@ -456,6 +466,101 @@ namespace {
         g_lastTick = now;
     }
 
+    // ------------------------------------------------------------------ 4. Time Slow
+    constexpr uint16_t FX_CLOCK = 416, FX_WINDING = 417;               // Effects ids (mod data)
+    enum : uint32_t { FX_ID = 0x105 /*u16*/, FX_POS = 0xD6 /*3 x i32*/, SPEED_TIMER = 0x459 /*u16*/,
+                      FX_WIDTH = 0x2A, FX_HEIGHT = 0x2E /*i32 scales, 4096 = 1*/, FX_LEFT = 0x10B, FX_AGE = 0x10F /*u32, 20 a second*/ };
+    constexpr int32_t FX_SMALL = 1229;                                 // the size a clock opens from and closes to
+    constexpr uint32_t F2_SLOWED = 0x10000;                            // CCreature +0x3EA, set by shot process type 4
+    typedef int (__thiscall *effect_fn)(void *world, uint32_t effect, uint32_t owner, int32_t *pos, uint16_t *facing, uint32_t *out); // CWorld vtable +0x38C
+    typedef int (__thiscall *effect_frame_fn)(void *effect, uint32_t a, uint32_t steps);        // 0x00434E80
+    typedef void (__thiscall *effect_move_fn)(void *effect, int32_t *pos);                      // 0x00446C70
+    std::unordered_map<uint16_t, uint32_t> g_windings;                 // caster's tag -> tick of the cast already shown
+    struct Follow { uint16_t tag; DWORD born, last; };
+    std::unordered_map<uint8_t *, Follow> g_clocks;                    // clock effect -> the creature it follows
+
+    enum : uint32_t { SHOT_DATA1 = 0x13D /*i32*/, SHOT_DATA2 = 0x141 /*u32*/, SHOT_TARGET = 0x147 /*u16*/,
+                      RATE = 0x3AF /*i32, 4096 = 1*/, RATE_BONUS = 0x3B3 /*i32*/ };
+    constexpr int32_t TIME_SLOW_DATA1 = 33, TIME_SLOW_DATA2 = 4;       // the spell's record: percent of the speed, seconds
+    std::unordered_map<uint16_t, uint32_t> g_timeSlowed;               // creature's tag -> tick it ends; lookups only (deterministic)
+
+    int __fastcall shotSpeed(uint8_t *shot, void *) {
+        uint8_t *c = creatureByTag(at<uint16_t>(shot, SHOT_TARGET));
+        uint16_t before = c ? at<uint16_t>(c, SPEED_TIMER) : 0;
+        int r = ((fire_fn) 0x004AE000)(shot);
+        if (c && !before && at<uint16_t>(c, SPEED_TIMER) && at<int32_t>(shot, SHOT_DATA1) == TIME_SLOW_DATA1
+            && (at<uint32_t>(shot, SHOT_DATA2) & 0xFFFF) == TIME_SLOW_DATA2) {
+            g_timeSlowed[at<uint16_t>(c, TAG)] = gameTick() + at<uint16_t>(c, SPEED_TIMER);
+            mc::log("Time Slow: creature %u (type %u) is slowed for %u ticks", (unsigned) at<uint16_t>(c, TAG), (unsigned) c[TYPE],
+                    (unsigned) at<uint16_t>(c, SPEED_TIMER));
+        }
+        return r;
+    }
+
+    // after the game's tick, which has just worked the bonus out again
+    void timeSlowTick(uint8_t *c) {
+        if (g_timeSlowed.empty()) return;
+        auto it = g_timeSlowed.find(at<uint16_t>(c, TAG));
+        if (it == g_timeSlowed.end()) return;
+        uint32_t left = it->second - gameTick();
+        if (!at<uint16_t>(c, SPEED_TIMER) || !(at<uint32_t>(c, FLAGS2) & F2_SLOWED) || left == 0 || left > 0x7FFF) { g_timeSlowed.erase(it); return; }
+        int32_t rate = at<int32_t>(c, RATE), whole = rate + at<int32_t>(c, RATE_BONUS);
+        if (whole > 0) at<int32_t>(c, RATE_BONUS) = whole / 2 - rate;
+    }
+
+    void windingTick(uint8_t *c) {
+        int slot = spellSlot(c, SP_TIME_SLOW);
+        if (slot < 0) return;
+        uint32_t cast = at<uint32_t>(c, LAST_FIRED + 4 * slot);
+        uint32_t &shown = g_windings[at<uint16_t>(c, TAG)];
+        if (cast == shown) return;
+        shown = cast;
+        if (!cast || gameTick() - cast > 1 || !instanceActive(c) || at<uint32_t>(c, INST_SLOT) != (uint32_t) slot) return;
+        uint32_t handle = 0;
+        uint16_t facing = 0;
+        int32_t pos[3] = {at<int32_t>(c, POS), at<int32_t>(c, POS + 4), at<int32_t>(c, POS + 8)};
+        ((effect_fn) vtable(world())[0x38C / 4])(world(), FX_WINDING, at<uint16_t>(c, OWNER), pos, &facing, &handle);
+        uint8_t *fx = (uint8_t *) handle;                              // the game gives the CEffect itself; 0 without a picture
+        if (fx && at<uint16_t>(fx, FX_ID) == FX_WINDING) at<int32_t>(fx, FX_WIDTH) = at<int32_t>(fx, FX_HEIGHT) = FX_SMALL;
+        mc::log("Time Slow: creature %u winds it up", (unsigned) at<uint16_t>(c, TAG));
+    }
+
+    int __fastcall effectFrame(uint8_t *fx, void *, uint32_t a, uint32_t steps) {
+        int r = ((effect_frame_fn) 0x00434E80)(fx, a, steps);
+        uint16_t id = at<uint16_t>(fx, FX_ID);
+        if (id != FX_CLOCK && id != FX_WINDING) return r;
+        if (r) {                                                       // it opens and closes instead of popping in and out
+            uint32_t age = at<uint32_t>(fx, FX_AGE), left = at<uint32_t>(fx, FX_LEFT), near_ = age < left ? age : left;
+            int32_t size = near_ >= 5 ? 4096 : FX_SMALL + 573 * (int32_t) near_;
+            at<int32_t>(fx, FX_WIDTH) = at<int32_t>(fx, FX_HEIGHT) = size;
+        }
+        if (id == FX_WINDING) return r;
+        if (!r) { g_clocks.erase(fx); return r; }                      // its time is up: the caller removes it
+        DWORD now = GetTickCount();
+        auto it = g_clocks.find(fx);
+        if (it == g_clocks.end() || now - it->second.last > 1000) it = g_clocks.insert_or_assign(fx, Follow{0, now, now}).first;
+        Follow &f = it->second;
+        int32_t *pos = &at<int32_t>(fx, FX_POS);
+        if (!f.tag && now - f.born < 700) {                            // new: the slowed creature it was made on
+            int64_t best = (int64_t) TILE * TILE;
+            forEachCreature([&](uint8_t *o) {
+                if (!at<uint16_t>(o, SPEED_TIMER) || !(at<uint32_t>(o, FLAGS2) & F2_SLOWED)) return;
+                int64_t dx = at<int32_t>(o, POS) - pos[0], dy = at<int32_t>(o, POS + 4) - pos[1], d = dx * dx + dy * dy;
+                if (d < best) { best = d; f.tag = at<uint16_t>(o, TAG); }
+            });
+        }
+        uint8_t *c = f.tag ? creatureByTag(f.tag) : nullptr;
+        if (c && at<uint16_t>(c, SPEED_TIMER) && at<int32_t>(c, HEALTH) > 0 && !(at<uint32_t>(c, FLAGS1) & F1_IN_HAND)) {
+            float k = (float) (now - f.last) * 0.008f;                 // glides after him: the world moves in 4 steps a second
+            if (k > 1) k = 1;
+            int32_t to[3] = {pos[0] + (int32_t) ((float) (at<int32_t>(c, POS) - pos[0]) * k),
+                             pos[1] + (int32_t) ((float) (at<int32_t>(c, POS + 4) - pos[1]) * k), pos[2]};
+            if (k > 0 && (to[0] != pos[0] || to[1] != pos[1])) ((effect_move_fn) 0x00446C70)(fx, to);
+        }
+        f.last = now;
+        return r;
+    }
+
     int __fastcall creatureTick(uint8_t *c, void *) {
         forgetOnNewLevel();
         int alive = ((tick_fn) 0x00488930)(c);
@@ -463,6 +568,8 @@ namespace {
         if (c[TYPE] == T_GOBLIN && !goblinTick(c)) return 0;
         bellAi(c);
         chargeAi(c);
+        timeSlowTick(c);
+        windingTick(c);
         return alive;
     }
 
@@ -510,6 +617,10 @@ namespace {
         int ai = 0;
         ai += write(0x0045CCBD, callFrom(0x0045CCBD, 0x0048C800), callTo(0x0045CCBD, (void *) aiSpellReady), "fight AI spell check 1");
         ai += write(0x0045CCEB, callFrom(0x0045CCEB, 0x0048C800), callTo(0x0045CCEB, (void *) aiSpellReady), "fight AI spell check 2");
+        if (!write(0x0069E894, le32(0x004AE000), le32((uint32_t) (uintptr_t) shotSpeed), "shot process type 4 (speed)"))
+            mc::log("abilities: Time Slow only slows the walk");
+        if (!write(0x0043BFF7, callFrom(0x0043BFF7, 0x00434E80), callTo(0x0043BFF7, (void *) effectFrame), "effect update call"))
+            mc::log("abilities: the Time Mage's clock stays where it was made");
         mc::log("abilities (Sanctus Bell, Charge, Goblin grows up): tick 1/1, level-up %d/1, spell fire %d/3, fight AI %d/2 patched",
                 grow, fire, ai);
         if (grow != 1 || fire != 3 || ai != 2) {
