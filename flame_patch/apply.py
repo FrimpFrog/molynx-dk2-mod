@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia", "menu_look", "map_page", "arrivals", "cutscenes", "campaign_first"]   # src/patches/<name>.cpp with patch::<name>::init(),
+PATCHES = ["molynx_creatures", "molynx_abilities", "sejanus_drag", "keeper_spells", "portal_lures", "encyclopedia", "menu_look", "map_page", "arrivals", "cutscenes", "menu_voice", "campaign_first"]   # src/patches/<name>.cpp with patch::<name>::init(),
                                                      # called in this order (molynx_creatures opens molynx.log)
 EXTRA_SOURCES = ["encyclopedia_core", "menu_logo"]                # src/patches/<name>.cpp with no init()
 
@@ -218,6 +218,8 @@ FLAME_REPLACE = [
     ("dk2/gui/main/win_main.cpp", '#include "main_layout.h"\n', '#include "main_layout.h"\n#include "patches/menu_logo.h"\n'),
     ("dk2/gui/main/win_main.cpp", "NULL, dk2::CButton_render_5367D0, NULL,", "NULL, (void *) patch::menu_logo::render, NULL,"),
     # the campaign entry at the top of the main menu, and the question for new players (campaign_first.h)
+    ("main.cpp", "            cur = next;\n        }\n", "            cur = next;\n        }\n        patch::menu_voice::finish();   // Soles: the line for Quit ends before the game closes\n"),
+    ("main.cpp", "#include \"dk2_globals.h\"\n", "#include \"dk2_globals.h\"\n#include \"patches/menu_voice.h\"\n"),
     ("dk2/gui/main_gui.cpp", "this->cgui_manager.createElements(main_layout(), ", "this->cgui_manager.createElements(patch::campaign_first::layout(main_layout()), "),
     ("dk2/gui/main_gui.cpp", "#include <patches/gui/main/single_player/win_custom_campaign.h>\n", "#include <patches/gui/main/single_player/win_custom_campaign.h>\n#include <patches/campaign_first.h>\n"),
     # the small glowing entries ("Kick Player", "Change map", "High", ...): their font at the menu's size

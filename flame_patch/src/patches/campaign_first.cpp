@@ -22,6 +22,7 @@
 #include <dk2_globals.h>
 #include "patches/campaign_first.h"
 #include "patches/logo_scale.h"
+#include "patches/menu_voice.h"
 #include "patches/molynx_creatures.h"
 #ifndef SOLES_TEST
 #include "tools/flame_config.h"
@@ -98,6 +99,7 @@ namespace {
 
     // ---- the main menu ----
     int __cdecl mainDriver(dk2::CButton *, dk2::CFrontEndComponent *front) {
+        patch::menu_voice::menuShown();
         static DWORD read = 0;
         if (GetTickCount() - read > 400 || !read) { readProgress(); read = GetTickCount() | 1; }
         dk2::CButton *fresh = entry(front, WIN_MAIN, ID_CAMPAIGN), *more = entry(front, WIN_MAIN, ID_CONTINUE);
@@ -111,6 +113,11 @@ namespace {
 
     void act(int window, int action, dk2::CFrontEndComponent *front) {      // the game's own handler; 0xFF: we checked the click
         dk2::CButton_handleLeftClick_538000(window, 0xFF0000 | action, front);
+    }
+
+    void __cdecl clickQuit(uint32_t arg1, uint32_t arg2, dk2::CFrontEndComponent *front) {       // the box that asks "are you sure" opens as before
+        if (front->arr_x16x30_hovered[ROW_MAIN][HIWORD(arg2)]) patch::menu_voice::quitPressed();
+        dk2::CButton_handleLeftClick_538000(arg1, arg2, front);
     }
 
     void __cdecl clickCampaign(uint32_t, uint32_t, dk2::CFrontEndComponent *front) {
@@ -335,6 +342,7 @@ dk2::WindowCfg **patch::campaign_first::layout(dk2::WindowCfg **windows) {
             if (b.idx == 1) g_like = b;
             if (b.idx == 10) b.leftClickHandler = (void *) clickOther;
         }
+    for (dk2::ButtonCfg &b : g_main) if (b.kind == BT_CClickButton && b.idx == 5) b.leftClickHandler = (void *) clickQuit;
     g_main.insert(g_main.begin(), makeDriver(ID_MAIN_DRIVER, (void *) mainDriver));
     g_main.push_back(makeEntry(ID_CAMPAIGN, (void *) clickCampaign, 0, g_like.x, TOP, g_like.w, g_like.h, TEXT_CAMPAIGN, 6, ROW_MAIN));
     g_main.push_back(makeEntry(ID_CONTINUE, (void *) clickCampaign, 0, g_like.x, TOP, g_like.w, g_like.h, TEXT_CONTINUE, 7, ROW_MAIN));
