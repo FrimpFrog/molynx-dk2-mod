@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>Soles Creatures Mod</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Soles Creatures Mod for Dungeon Keeper II: ten new creatures, a 12-level campaign, ten redone rooms and new Keeper spells. Coming December 2026.">
+<meta name="description" content="Soles Creatures Mod for Dungeon Keeper II: ten new creatures, a 12-level campaign, ten redone rooms and new Keeper spells. A free download.">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="assets/img/logo_mark.webp" type="image/webp">
 <style>
@@ -441,7 +441,7 @@ code { font-family: var(--f-mono); font-size: .9em; color: #ffe2a0; background: 
     </div>
     <div class="mfoot">
       <p>An unofficial, non-commercial fan mod for Dungeon Keeper II. Not affiliated with Electronic Arts or Bullfrog Productions. You need your own copy of the game. <a href="#credits">Credits</a></p>
-      <p class="mrel"><b>Coming December 2026</b><a href="https://youtu.be/zDpBn0TKx5k" target="_blank" rel="noopener">Watch Official Trailer #1</a></p>
+      <p class="mrel"><b id="relLine"><a href="#install">Out now: download the mod</a></b><a href="https://youtu.be/zDpBn0TKx5k" target="_blank" rel="noopener">Watch Official Trailer #1</a></p>
     </div>
   </section>
 
@@ -502,11 +502,12 @@ code { font-family: var(--f-mono); font-size: .9em; color: #ffe2a0; background: 
   <section class="scr doc" id="s-artwork" hidden><div class="in"><h2 tabindex="-1">Artwork</h2><p class="note">Concept art for the new creatures, credited to the artists who drew it.</p><div id="artList"></div></div></section>
 
   <section class="scr doc" id="s-install" hidden><div class="in"><h2 tabindex="-1">Install</h2>
-    <p class="note">The download link goes here on release day. You need Dungeon Keeper 2 from GOG. The Flame mod loader is in the download.</p>
+    <p class="dl" id="relBox"><a class="btn" href="https://github.com/FrimpFrog/molynx-dk2-mod/releases/latest" target="_blank" rel="noopener">Download from GitHub</a></p>
+    <p class="note">You need Dungeon Keeper 2 from GOG. The Flame mod loader is in the download.</p>
     <ol class="steps">
       <li><b>Copy your game</b>Make a copy of your whole Dungeon Keeper 2 folder and start from a clean game without other mods. Your normal game stays exactly as it is.</li>
       <li><b>Copy the mod in</b>Unzip the download and copy everything inside <code>Copy into your Dungeon Keeper 2 folder</code> into the copied game. If Windows asks, replace the files.</li>
-      <li><b>Start the game</b>Run <code>DKII-DX.exe</code> in the copied folder. The GOG Galaxy launcher does not work with Flame.</li>
+      <li><b>Start the game</b>Run <code>DKII-DX.exe</code> in the copied folder and press Play. The GOG Galaxy launcher does not work with Flame.</li>
       <li><b>If your screen is smaller than 1920 by 1080</b>Open <code>flame\config.toml</code> in Notepad and change <code>game-res</code> and <code>menu-res</code>. Use 800x600 or bigger.</li>
     </ol>
     <p class="note">To remove the mod, delete the copied folder.</p>
@@ -564,9 +565,9 @@ const LB = { url: 'https://ldgyqqgbqryqdxpvlked.supabase.co', key: 'sb_publishab
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const CREATURES = {
   molynx: { name: 'Molynx', set: 'Creatures', line: 'Living stone, sworn to guard the Reaper.', what: 'Living stone, sworn to guard the Horned Reaper. He slams the ground with his mace and shakes every foe around him.', how: 'Sacrifice a Bile Demon and a Troll, then cast Tremor on the Temple.', ic: ['v_bile_demon', 'v_troll', 'r_temple'], img: 'p_molynx', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Ground Slam', 'Magic'], ['Roar', 'Angry'], ['Celebrate', 'Dance']] },
-  necromancer: { name: 'Necromancer', set: 'Creatures', line: 'Raises what your enemies leave behind.', what: 'A fallen knight who bargained his soul for the storm. From level 8 he raises the dead around him as Skeletons.', how: 'Comes for a Graveyard, 5 by 5 or bigger.', ic: ['r_graveyard'], img: 'p_necromancer', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Raise the fallen', 'Magic'], ['Research', 'Research'], ['Dance', 'Dance']] },
+  necromancer: { name: 'Necromancer', set: 'Creatures', line: 'Raises what your enemies leave behind.', what: 'A fallen knight who bargained his soul for the storm. From level 4 he raises the dead around him as Skeletons.', how: 'Comes for a Graveyard, 5 by 5 or bigger.', ic: ['r_graveyard'], img: 'p_necromancer', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Raise the fallen', 'Magic'], ['Research', 'Research'], ['Dance', 'Dance']] },
   orc: { name: 'Orc', set: 'Creatures', line: 'Mallet first. Questions never.', what: 'A brute of the old wars who hits harder than a Troll. Mallet first, questions never.', how: 'Comes for a Training Room and a Guard Room, both 5 by 5.', ic: ['r_training', 'r_guard_room'], img: 'p_orc', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Attack', 'Melee'], ['Dance', 'Dance']] },
-  reaper: { name: 'Classic Reaper', set: 'Creatures', by: 'Design by Quuz', line: 'An old friend.', what: 'The Reaper of an older age, risen again with a silver scythe. He needs no food and no sleep.', how: 'Sacrifice a Black Knight and a Dark Angel, then cast Inferno on the Temple.', ic: ['r_temple'], img: 'p_hreaper', moves: [['Roar', 'Idle'], ['Walk', 'Walk'], ['Attack', 'Melee'], ['Dance', 'Dance']] },
+  reaper: { name: 'Classic Reaper', set: 'Creatures', by: 'Design by Quuz', line: 'An old friend.', what: 'The Reaper of an older age, risen again with a silver scythe. He needs no food and no sleep.', how: 'Sacrifice a Black Knight, a Dark Angel and a Bile Demon in the Temple.', ic: ['v_bile_demon', 'r_temple'], img: 'p_hreaper', moves: [['Roar', 'Idle'], ['Walk', 'Walk'], ['Attack', 'Melee'], ['Dance', 'Dance']] },
   dragon: { name: 'Dragon', set: 'Creatures', line: 'Lights the torches. And the heroes.', what: 'An ancient fire-breather drawn up from the deep by the smell of gold. From level 8 he hurls balls of flame.', how: 'Comes for a Treasury ten tiles square.', ic: ['r_treasury'], img: 'p_dragon', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Burning Breath', 'Magic'], ['Dance', 'Dance']] },
   sejanus: { name: 'Sejanus', set: 'Creatures', line: 'A demon horse tasked to hunt Goodly Heroes.', what: 'The Hunter. The fastest runner in the dungeon, and the last thing a fleeing hero sees.', how: 'Comes for a Combat Pit and a Training Room, both 5 by 5.', ic: ['r_pit', 'r_training'], img: 'p_sejanus', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Attack', 'Melee'], ['Drive the pack', 'Magic'], ['Dance', 'Dance']] },
   gargoyle: { name: 'Gargoyle', set: 'Creatures', line: 'Carved from stone. Woken by war.', what: 'A small stone demon on leathery wings. Cheap to keep, and his hide shrugs off blows a Goblin would feel.', how: 'Comes for a Prison, 5 by 5 or bigger.', ic: ['r_prison'], img: 'p_gargoyle', moves: [['Idle', 'Idle'], ['Walk', 'Walk'], ['Attack', 'Melee'], ['Dance', 'Dance']] },
@@ -2323,6 +2324,13 @@ UI.stillSpots = function () {
 };
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => UI.init()); else UI.init();
 
+
+// until version 1.0 is on GitHub, say so instead of linking to an empty page
+fetch('https://api.github.com/repos/FrimpFrog/molynx-dk2-mod/releases/latest').then((q) => {
+  if (q.status !== 404) return;
+  document.getElementById('relLine').textContent = 'Coming December 2026';
+  document.getElementById('relBox').innerHTML = '<span class="note">The download link goes here on release day.</span>';
+}).catch(() => {});
 </script>
 </body>
 </html>
