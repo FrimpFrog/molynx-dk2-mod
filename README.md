@@ -7,6 +7,7 @@ Ten new creatures and a new 12 level campaign for Dungeon Keeper II. Free to dow
 **[Download the mod](https://github.com/FrimpFrog/molynx-dk2-mod/releases/latest)** (you need Dungeon Keeper 2 from GOG)
 
 Website: [frimpfrog.github.io/molynx-dk2-mod](https://frimpfrog.github.io/molynx-dk2-mod/)
+
 Trailer: [Official Trailer #1](https://youtu.be/zDpBn0TKx5k)
 
 ![The main menu](images/menu.jpg)
